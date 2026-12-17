@@ -1,0 +1,396 @@
+{-# LANGUAGE DeriveFoldable #-}
+{-# LANGUAGE DeriveFunctor #-}
+{-# LANGUAGE DeriveTraversable #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+module Purposes
+  ( Parsed
+  , Validated
+  , Grounded
+  , ParseError
+  , ValidationError(..)
+  , Error(..)
+  , parse
+  , validate
+  , instantiate
+  , relation
+  , Name
+  , nameText
+  , parseName
+  , Path
+  , pathText
+  , parsePath
+  , Value(..)
+  , Call(..)
+  , parseCall
+  , Fact(..)
+  , parseFact
+  , Requirements
+  , requirement
+  , requirementFacts
+  , requirementAssumptions
+  , conflicts
+  , Query(..)
+  , Purposes
+  , purposeCalls
+  , rootPurposes
+  , selectPurposes
+  , Node(..)
+  , groundedNodes
+  , module Galois
+  ) where
+
+import Control.Exception (Exception, throw)
+import Control.Monad (foldM, unless, void, when)
+import Data.Char (isAlphaNum)
+import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (traverse_)
+import Data.Graph (SCC(..), stronglyConnComp)
+import Data.List (intercalate)
+import Data.List.NonEmpty (NonEmpty(..))
+import qualified Data.List.NonEmpty as NonEmpty
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as Text
+import Galois
+import qualified Text.Parsec as P
+import Text.Parsec ((<|>))
+import Text.Parsec.Language (emptyDef)
+import Text.Parsec.String (Parser)
+import qualified Text.Parsec.Token as Token
+
+newtype Name = Name Text deriving (Eq, Ord, Show)
+newtype Path = Path (NonEmpty Name) deriving (Eq, Ord, Show)
+
+data Value = Text String | Number Integer | Boolean Bool | Package Path
+  deriving (Eq, Ord, Show)
+
+data Call a = Call Name [a]
+  deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
+
+data Fact a = Assign Path a | Member Path a | Assume a
+  deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
+
+data Expr = Constant Value | Parameter Name
+
+data Clause a = Invoke (Call a) | Assert (Fact a)
+  deriving (Functor, Foldable, Traversable)
+
+data Rule = Rule Name [Name] [Clause Expr]
+
+type Rules = Map.Map Name Rule
+
+newtype Parsed = Parsed [Rule]
+newtype Validated = Validated Rules
+
+data Slot = Equality Path | Membership Path | Assumption deriving (Eq, Ord, Show)
+newtype Requirements = Requirements (Map.Map Slot (Set.Set Value)) deriving (Eq, Show)
+
+instance Semigroup Requirements where
+  Requirements a <> Requirements b = Requirements (Map.unionWith Set.union a b)
+
+instance Monoid Requirements where
+  mempty = Requirements Map.empty
+
+instance Join Requirements where
+  below (Requirements a) (Requirements b) = Map.isSubmapOfBy Set.isSubsetOf a b
+
+requirement :: Fact Value -> Requirements
+requirement fact = case fact of
+  Assign path value -> one (Equality path) value
+  Member path value -> one (Membership path) value
+  Assume value -> one Assumption value
+  where
+    one slot value = Requirements (Map.singleton slot (Set.singleton value))
+
+-- | Assignments and memberships in path and value order within each kind.
+requirementFacts :: Requirements -> [Fact Value]
+requirementFacts (Requirements rows) =
+  [fact value | (slot, values) <- Map.toAscList rows, fact <- fieldFact slot, value <- Set.toAscList values]
+  where
+    fieldFact (Equality path) = [Assign path]
+    fieldFact (Membership path) = [Member path]
+    fieldFact Assumption = []
+
+requirementAssumptions :: Requirements -> Set.Set Value
+requirementAssumptions (Requirements rows) = Map.findWithDefault Set.empty Assumption rows
+
+conflicts :: Requirements -> [(Path, Set.Set Value)]
+conflicts (Requirements rows) =
+  [(path, values) | (Equality path, values) <- Map.toAscList rows, Set.size values > 1]
+
+data Query = Query
+  { queryRoots :: [Call Value]
+  , queryCandidates :: [Call Value]
+  , queryHave :: Requirements
+  } deriving (Eq, Show)
+
+data Node = Node
+  { nodeCalls :: [Call Value]
+  , nodeFacts :: Requirements
+  , nodeLeaves :: Requirements
+  } deriving (Eq, Show)
+
+type Graph = Map.Map (Call Value) Node
+
+newtype Purposes = Purposes (Set.Set (Call Value)) deriving (Eq, Ord, Show)
+data Grounded = Grounded Purposes Graph
+
+purposeCalls :: Purposes -> Set.Set (Call Value)
+purposeCalls (Purposes calls) = calls
+
+rootPurposes :: Grounded -> Purposes
+rootPurposes (Grounded roots _) = roots
+
+groundedNodes :: Grounded -> Map.Map (Call Value) Node
+groundedNodes (Grounded _ graph) = graph
+
+newtype ParseError = ParseError P.ParseError deriving Eq
+
+instance Show ParseError where
+  show (ParseError err) = show err
+
+data ValidationError
+  = DuplicateRule Name
+  | DuplicateParameter Name Name
+  | ReservedRule Name
+  | ReservedParameter Name Name
+  | InvalidRule Name Error
+  | RuleCycle [Name]
+  deriving Eq
+
+instance Show ValidationError where
+  show (DuplicateRule name) = "duplicate rule " ++ renderName name
+  show (DuplicateParameter name parameter) =
+    inRule name ("duplicate parameter " ++ renderName parameter)
+  show (ReservedRule name) = renderName name ++ " is reserved"
+  show (ReservedParameter name parameter) =
+    inRule name ("reserved parameter " ++ renderName parameter)
+  show (InvalidRule name err) = inRule name (show err)
+  show (RuleCycle names) = "cycle among rules: " ++ intercalate ", " (map renderName names)
+
+data Error
+  = UndefinedCall Name
+  | ArityMismatch Name Int Int
+  | UnboundParameter Name
+  | PurposeOutsideUniverse (Call Value)
+  deriving Eq
+
+instance Show Error where
+  show (UndefinedCall name) = "undefined call " ++ renderName name
+  show (ArityMismatch name expected actual) = "arity error in " ++ renderName name
+    ++ ": expected " ++ show expected ++ ", got " ++ show actual
+  show (UnboundParameter name) = "unbound parameter " ++ renderName name
+  show (PurposeOutsideUniverse (Call name arguments)) =
+    "purpose outside the grounded universe: " ++ renderName name ++ " " ++ show arguments
+
+instance Exception Error
+
+nameText :: Name -> Text
+nameText (Name name) = name
+
+renderName :: Name -> String
+renderName = Text.unpack . nameText
+
+inRule :: Name -> String -> String
+inRule name message = "in rule " ++ renderName name ++ ": " ++ message
+
+pathText :: Path -> Text
+pathText (Path names) = Text.intercalate "." (map nameText (NonEmpty.toList names))
+
+parse :: Text -> Either ParseError Parsed
+parse = parseText "purposes" (Parsed <$> P.many ruleParser)
+
+parseName :: Text -> Either ParseError Name
+parseName = parseText "name" nameParser
+
+parsePath :: Text -> Either ParseError Path
+parsePath = parseText "path" pathParser
+
+parseCall :: Text -> Either ParseError (Call Value)
+parseCall = parseText "call" (groundParser (callParser exprParser))
+
+parseFact :: Text -> Either ParseError (Fact Value)
+parseFact = parseText "fact" (groundParser factParser)
+
+parseText :: String -> Parser a -> Text -> Either ParseError a
+parseText label parser =
+  either (Left . ParseError) Right . P.parse (P.spaces *> parser <* P.eof) label . Text.unpack
+
+groundParser :: Traversable t => Parser (t Expr) -> Parser (t Value)
+groundParser parser = parser >>= traverse (either (fail . show) pure . resolve Map.empty)
+
+lexeme :: Parser a -> Parser a
+lexeme parser = parser <* P.spaces
+
+symbol :: String -> Parser String
+symbol = lexeme . P.string
+
+nameChar :: Parser Char
+nameChar = P.satisfy (\char -> isAlphaNum char || char == '_' || char == '-')
+
+keyword :: String -> Parser ()
+keyword word = lexeme (P.try (P.string word *> P.notFollowedBy nameChar))
+
+nameParser :: Parser Name
+nameParser = lexeme (Name . Text.pack <$> ((:) <$> (P.letter <|> P.char '_') <*> P.many nameChar))
+
+pathParser :: Parser Path
+pathParser = Path <$> ((:|) <$> nameParser <*> P.many (symbol "." *> nameParser))
+
+parens :: Parser a -> Parser a
+parens = P.between (symbol "(") (symbol ")")
+
+argsParser :: Parser a -> Parser [a]
+argsParser item = P.option [] (parens (P.sepBy item (symbol ",")))
+
+callParser :: Parser a -> Parser (Call a)
+callParser item = Call <$> nameParser <*> argsParser item
+
+exprParser :: Parser Expr
+exprParser = (Constant . Text <$> Token.stringLiteral (Token.makeTokenParser emptyDef))
+  <|> (Constant . Number <$> integer)
+  <|> named
+  where
+    integer = lexeme $ do
+      sign <- P.option "" (P.string "-")
+      digits <- P.many1 P.digit
+      P.notFollowedBy nameChar
+      pure (read (sign ++ digits))
+
+    named = do
+      path@(Path (name :| rest)) <- pathParser
+      case (name, rest) of
+        (Name "true", []) -> pure (Constant (Boolean True))
+        (Name "false", []) -> pure (Constant (Boolean False))
+        (parameter, []) -> pure (Parameter parameter)
+        (Name "pkgs", _) -> pure (Constant (Package path))
+        _ -> fail "a value path must start with pkgs."
+
+factParser :: Parser (Fact Expr)
+factParser = fieldFact <|> memberFact <|> assumption
+  where
+    fieldFact = do
+      (field, operation) <- P.try $
+        (,) <$> pathParser <*> ((Assign <$ symbol "=") <|> (Member <$ keyword "has"))
+      operation field <$> exprParser
+
+    memberFact = do
+      value <- P.try (exprParser <* keyword "in")
+      field <- pathParser
+      pure (Member field value)
+
+    assumption = Assume <$> (keyword "assume" *> parens exprParser)
+
+ruleParser :: Parser Rule
+ruleParser = do
+  name <- nameParser
+  parameters <- argsParser nameParser
+  void (symbol "<=")
+  clauses <- P.between (symbol "{") (symbol "}") (P.sepEndBy clause (symbol ","))
+  pure (Rule name parameters clauses)
+  where
+    clause = (Assert <$> factParser) <|> (Invoke <$> callParser exprParser)
+
+validate :: Parsed -> Either ValidationError Validated
+validate (Parsed declarations) = do
+  checkUnique DuplicateRule [name | Rule name _ _ <- declarations]
+  traverse_ checkRule declarations
+  traverse_ checkCycle $ stronglyConnComp
+    [(name, name, [callee | Invoke (Call callee _) <- body]) | Rule name _ body <- declarations]
+  pure (Validated rules)
+  where
+    rules = Map.fromList [(name, rule) | rule@(Rule name _ _) <- declarations]
+
+    checkRule (Rule name parameters body) = do
+      when (name == Name "assume") (Left (ReservedRule name))
+      checkUnique (DuplicateParameter name) parameters
+      traverse_ (checkParameter name) parameters
+      traverse_ (checkClause name (Set.fromList parameters)) body
+
+    checkParameter name parameter =
+      when (parameter `elem` [Name "true", Name "false"]) $
+        Left (ReservedParameter name parameter)
+
+    checkClause name parameters clause = do
+      traverse_ checkValue clause
+      case clause of
+        Invoke call -> either (Left . InvalidRule name) (const (Right ())) (findRule rules call)
+        Assert _ -> pure ()
+      where
+        checkValue (Constant _) = pure ()
+        checkValue (Parameter parameter) =
+          unless (Set.member parameter parameters) $
+            Left (InvalidRule name (UnboundParameter parameter))
+
+    checkCycle (AcyclicSCC _) = pure ()
+    checkCycle (CyclicSCC names) = Left (RuleCycle names)
+
+checkUnique :: Ord a => (a -> e) -> [a] -> Either e ()
+checkUnique duplicate = go Set.empty
+  where
+    go _ [] = pure ()
+    go seen (item : rest)
+      | Set.member item seen = Left (duplicate item)
+      | otherwise = go (Set.insert item seen) rest
+
+findRule :: Rules -> Call a -> Either Error Rule
+findRule rules (Call name arguments) =
+  case Map.lookup name rules of
+    Nothing -> Left (UndefinedCall name)
+    Just rule@(Rule _ parameters _)
+      | length parameters == length arguments -> Right rule
+      | otherwise -> Left (ArityMismatch name (length parameters) (length arguments))
+
+resolve :: Map.Map Name Value -> Expr -> Either Error Value
+resolve _ (Constant value) = Right value
+resolve bindings (Parameter name) =
+  maybe (Left (UnboundParameter name)) Right (Map.lookup name bindings)
+
+instantiate :: Validated -> Query -> Either Error Grounded
+instantiate (Validated rules) query = do
+  graph <- foldM visit Map.empty (queryRoots query ++ queryCandidates query)
+  pure (Grounded (Purposes (Set.fromList (queryRoots query))) graph)
+  where
+    visit graph call = fst <$> expand rules graph call
+
+expand :: Rules -> Graph -> Call Value -> Either Error (Graph, Requirements)
+expand rules graph call@(Call _ arguments) =
+  case Map.lookup call graph of
+    Just node -> pure (graph, nodeLeaves node)
+    Nothing -> do
+      Rule _ parameters body <- findRule rules call
+      let bindings = Map.fromList (zip parameters arguments)
+      clauses <- traverse (traverse (resolve bindings)) body
+      let children = nubOrd [child | Invoke child <- clauses]
+          facts = foldMap requirement [fact | Assert fact <- clauses]
+      (subgraph, leaves) <- foldM expandChild (graph, facts) children
+      let node = Node children facts leaves
+      pure (Map.insert call node subgraph, leaves)
+  where
+    expandChild (visited, leaves) child = do
+      (visited', childLeaves) <- expand rules visited child
+      pure (visited', leaves <> childLeaves)
+
+-- | Select calls in this grounded graph for a forward lookup.
+selectPurposes :: Grounded -> [Call Value] -> Either Error Purposes
+selectPurposes grounded = checkedPurposes (groundedNodes grounded) . Set.fromList
+
+checkedPurposes :: Graph -> Set.Set (Call Value) -> Either Error Purposes
+checkedPurposes graph calls =
+  case Set.lookupMin (Set.filter (`Map.notMember` graph) calls) of
+    Nothing -> Right (Purposes calls)
+    Just unknown -> Left (PurposeOutsideUniverse unknown)
+
+-- | The universe includes the roots, candidates, and their dependencies.
+-- 'lower' throws 'PurposeOutsideUniverse' if given a selection with a call
+-- outside that universe. Use 'selectPurposes' to check calls before lowering.
+relation :: Grounded -> Connection Purposes Requirements
+relation (Grounded _ graph) = Connection forward (Purposes . upper connection)
+  where
+    connection = fromRelation (Map.map nodeLeaves graph)
+    forward (Purposes calls) =
+      case checkedPurposes graph calls of
+        Left err -> throw err
+        Right _ -> lower connection calls
