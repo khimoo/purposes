@@ -1,4 +1,9 @@
-{ pkgs, compile }:
+{
+  pkgs,
+  compile,
+  sources,
+  sourceArguments,
+}:
 let
   inherit (pkgs) lib;
   files = {
@@ -79,6 +84,26 @@ let
     (plan [ "bluetooth" ] { unsafe = files; }).module
     resolved.module
   ];
+
+  # Several DSL files form one namespace; unsafe files resolve beside the DSL file that names them.
+  project =
+    props: purposes: extra:
+    compile (
+      {
+        inherit pkgs props purposes;
+      }
+      // extra
+    );
+  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { };
+  # The same files listed again, in another order, under several entries.
+  reordered = project [ ./extra.dsl ./props/net ./props ./props/base.dsl ] [ "mixer" "audio" "extra" ] { };
+  built = evaluate [ tree.module ];
+  sorted = lib.sort lib.lessThan;
+  propsFiles = sources ./props;
+  # The compiler's arguments carry the DSL files as their only store dependencies.
+  argumentContext = builtins.attrNames (
+    builtins.getContext (lib.concatStrings (sourceArguments propsFiles))
+  );
 in
 assert selected.assumptions == [ "display" ];
 assert selected.unsafe == [ ];
@@ -144,4 +169,64 @@ assert fails
   (plan [ "audio" ] { unsafe = name: if name == "audio.nix" then null else files.${name}; }).module;
 assert fails (plan [ "audio" ] { unsafe = name: ./unsafe + "/missing-${name}"; }).module;
 assert fails (plan [ "audio" ] { unsafe = ./unsafe; }).module;
+assert
+  map toString propsFiles == map toString [
+    ./props/audio/audio.dsl
+    ./props/audio/mixer.dsl
+    ./props/base.dsl
+    ./props/forced/forced.dsl
+    ./props/net/bluetooth.dsl
+    ./props/ui/nested/deep/display.dsl
+    ./props/ui/other.dsl
+  ];
+assert builtins.length argumentContext == builtins.length propsFiles;
+assert builtins.all (lib.hasSuffix "-purposes-source.dsl") argumentContext;
+assert
+  tree.unsafe == [
+    ./props/audio/audio.nix
+    ./props/audio/shared.nix
+    ./props/net/shared.nix
+  ];
+assert tree.assumptions == [ "display" ];
+assert
+  sorted built.test.log == [
+    "audio"
+    "audio/shared"
+    "extra"
+    "net/shared"
+    "relative"
+  ];
+assert
+  built.test.fonts == [
+    "a"
+    "b"
+    "a"
+  ];
+assert built.test.bluetooth;
+assert passes built;
+assert
+  !builtins.any (node: builtins.elem node.call.name [
+    "other"
+    "absent"
+    "forced"
+  ]) tree.report.nodes;
+assert reordered.unsafe == tree.unsafe;
+assert reordered.report.sources == tree.report.sources;
+assert reordered.report.forward == tree.report.forward;
+assert reordered.report.nodes == tree.report.nodes;
+assert (project ./props [ "editor" ] { }).unsafe == [ ];
+assert fails (project [ ./props ] [ "editor" "other" ] { });
+assert fails (project [ ./props ] [ "absent" ] { }).module;
+assert fails (project [ ./missing ] [ "editor" ] { });
+assert fails (project [ (toString ./extra.dsl) ] [ "extra" ] { });
+assert fails (project [ ./props ] [ "audio" ] { unsafe = files; });
+assert fails (project [ ./props ] [ ] { });
+assert fails (project [ ./links/module ] [ "linked" ] { }).module;
+assert fails (project [ ./links/source ] [ "linked" ] { });
+assert fails (project [ ./links/source/alias.dsl ] [ "linked" ] { });
+assert
+  let
+    forcedProject = evaluate [ (project [ ./props ] [ "forced" ] { }).module ];
+  in
+  forcedProject.test.log == [ "forced" ] && !(passes forcedProject);
 pkgs.runCommand "purposes-backend" { } "touch $out"

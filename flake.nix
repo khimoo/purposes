@@ -28,8 +28,27 @@
             }/bin/purposes ${./spec/cases.json}
             touch "$out"
           '';
+        library =
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+          in
+          pkgs.runCommand "purposes-library" { nativeBuildInputs = [ pkgs.ghc ]; } ''
+            ghc --make -Wall -Werror -i${./src} -outputdir build ${./test/Library.hs} -o library-api
+            ./library-api
+            ghc --make -Wall -Werror -i${./src} -outputdir build ${./examples/Library.hs} -o example
+            ./example
+            touch "$out"
+          '';
+        cli =
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+          in
+          pkgs.runCommand "purposes-cli" { LANG = "C.UTF-8"; } ''
+            ${pkgs.python3}/bin/python ${self}/test/cli.py ${self.packages.${system}.default}/bin/purposes
+            touch "$out"
+          '';
         backend = import ./test/backend.nix {
-          inherit (self.lib) compile;
+          inherit (self.lib) compile sources sourceArguments;
           pkgs = nixpkgs.legacyPackages.${system};
         };
       });

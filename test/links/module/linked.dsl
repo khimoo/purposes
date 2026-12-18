@@ -1,0 +1,1 @@
+linked <= { unsafe("linked.nix") }

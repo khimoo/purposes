@@ -4,11 +4,13 @@ module Main (main) where
 
 import Control.Exception (evaluate, try)
 import Control.Monad (forM_, unless)
+import Data.List (isPrefixOf, permutations)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Galois
 import Purposes
+import Purposes.Project
 
 main :: IO ()
 main = do
@@ -17,6 +19,7 @@ main = do
   conflictReporting
   exactLists
   unsafeFiles
+  projects
   putStrLn "Library API verification passed"
 
 invalidStages :: IO ()
@@ -223,13 +226,20 @@ unsafeFiles = do
   audioFile <- right (parseUnsafeFile "audio.nix")
   otherFile <- right (parseUnsafeFile "other_2.d-x.nix")
   equal "a file name keeps its text" "bluetooth.nix" (unsafeFileText bluetoothFile)
-  forM_ ["", ".nix", ".b.nix", "-b.nix", "b", "b.txt", "b.nix.txt", "../b.nix", "a/b.nix", "/b.nix", "b\\c.nix", "b nix.nix", " b.nix", "b.nix ", "\38634.nix"] $
+  forM_ ["", ".nix", ".b.nix", "-b.nix", "b", "b.txt", "b.nix.txt", "b\\c.nix", "b nix.nix", " b.nix", "b.nix ", "\38634.nix", "a/", "/", "a/.b.nix", "a/b.txt"] $
     \name -> expectLeft (show name) (parseUnsafeFile name)
+  located <- right (parseUnsafeFile "./props/x/../net//bluetooth.nix")
+  equal "a location is normalized" "props/net/bluetooth.nix" (unsafeFileText located)
+  equal "a location has a directory" "props/net" (unsafeFileDirectory located)
+  equal "a location has a name" "bluetooth.nix" (unsafeFileName located)
+  rooted <- right (parseUnsafeFile "/b.nix")
+  equal "a file at the root" ("/", "/b.nix") (unsafeFileDirectory rooted, unsafeFileText rooted)
   equal "a ground unsafe fact" (Right (Unsafe bluetoothFile)) (parseFact "unsafe(\"bluetooth.nix\")")
+  equal "a query names an unsafe file by location" (Right (Unsafe located))
+    (parseFact "unsafe(\"props/net/bluetooth.nix\")")
   expectLeft "a parameter cannot name an unsafe file" (parse "a(f) <= { unsafe(f) }")
   expectLeft "a list cannot name an unsafe file" (parse "a <= { unsafe([\"a.nix\"]) }")
   expectLeft "an unsafe file has no directory" (parse "a <= { unsafe(\"../a.nix\") }")
-  expectLeft "an unsafe file in a query has no directory" (parseFact "unsafe(\"a/b.nix\")")
   unsafeName <- right (parseName "unsafe")
   reserved <- right (parse "unsafe <= {}")
   expectError "unsafe is reserved" (ReservedRule unsafeName) (validate reserved)
@@ -279,6 +289,58 @@ unsafeFiles = do
       , "audio <= { bluetooth, unsafe( \"audio.nix\" ), unsafe(\"bluetooth.nix\"), }"
       , "desk <= { audio, bluetooth, assume(\"bluetooth.nix\") }"
       ]
+
+projects :: IO ()
+projects = do
+  let source name text = Source name (Text.unlines text)
+      net = source "props/net/net.dsl" ["bluetooth <= { hw.bluetooth = true, unsafe(\"shared.nix\") }"]
+      audio = source "./props/audio/audio.dsl" ["audio <= { bluetooth, unsafe(\"shared.nix\") }"]
+      mixer = source "props/audio/mixer.dsl" ["", "  mixer <= { audio, unsafe(\"shared.nix\") }"]
+      other = source "/etc/other.dsl" ["other <= { hw.bluetooth = false }"]
+      sources = [net, audio, mixer, other]
+  project <- right (loadProject sources)
+  equal "sources are normalized and sorted"
+    ["/etc/other.dsl", "props/audio/audio.dsl", "props/audio/mixer.dsl", "props/net/net.dsl"]
+    (projectSources project)
+  forM_ (permutations sources) $ \order -> do
+    reordered <- right (loadProject (order ++ [net]))
+    equal "sources do not depend on order" (projectSources project) (projectSources reordered)
+    equal "rules do not depend on order"
+      (ruleLocations (projectParsed project)) (ruleLocations (projectParsed reordered))
+
+  mixerCall <- right (parseCall "mixer")
+  grounded <- right (instantiate (projectRules project) (Query [mixerCall] [] mempty))
+  let forward = Galois.lower (relation grounded) (rootPurposes grounded)
+  audioShared <- right (parseUnsafeFile "props/audio/shared.nix")
+  netShared <- right (parseUnsafeFile "props/net/shared.nix")
+  equal "unsafe files lie beside their sources, each once" (Set.fromList [audioShared, netShared])
+    (requirementUnsafe forward)
+  equal "a rule nobody selects adds nothing" [] (conflicts forward)
+  mixerName <- right (parseName "mixer")
+  equal "a rule knows its location" (Just (Location "props/audio/mixer.dsl" 2 3))
+    (ruleLocation (projectRules project) mixerName)
+  bare <- right (parse "x <= { unsafe(\"f.nix\") }")
+  equal "text without a path has the source purposes" ["purposes:1:1"]
+    (map (renderLocation . snd) (ruleLocations bare))
+
+  let failure label expected sources' = case loadProject sources' of
+        Left err -> equal label expected (lines (show err))
+        Right _ -> fail (label ++ ": expected an error")
+  failure "a duplicate names every definition"
+    ["props/dup.dsl:2:1: duplicate rule bluetooth", "props/net/net.dsl:1:1: duplicate rule bluetooth"]
+    [net, source "props/dup.dsl" ["", "bluetooth <= {}"]]
+  failure "a cycle across sources names each rule"
+    ["a.dsl:1:1: cycle among rules: a, b", "b.dsl:1:1: cycle among rules: a, b"]
+    [source "b.dsl" ["b <= { a }"], source "a.dsl" ["a <= { b }"]]
+  failure "an undefined call names its rule" ["a.dsl:1:1: in rule a: undefined call b"]
+    [source "a.dsl" ["a <= { b }"]]
+  failure "a source named twice with different text" ["props/net/net.dsl: given twice with different text"]
+    [net, net { sourceText = "" }]
+  failure "a source needs a name" ["a source needs a name"] [source "." []]
+  case loadProject [source "b.dsl" ["b <= {", "  p = }"]] of
+    Left (SyntaxError err) ->
+      unless ("b.dsl:2:7: unexpected" `isPrefixOf` show err) (fail ("syntax error: " ++ show err))
+    _ -> fail "expected a syntax error"
 
 joinLaws :: [Requirements] -> IO ()
 joinLaws samples =

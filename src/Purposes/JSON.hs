@@ -1,5 +1,5 @@
 module Purposes.JSON
-  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict ) where
+  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation ) where
 
 import Data.Char (ord)
 import Data.List (intercalate)
@@ -58,7 +58,8 @@ jsonFacts = jsonArray id . mapMaybe field . requirementFacts
     render operation path value = jsonObject
       [("op", jsonString operation), ("path", jsonPath path), ("value", jsonValue value)]
 
--- | The unsafe file names in ascending order.
+-- | The unsafe file locations, as 'unsafeFileText' spells them, ordered by
+-- directory and then name.
 jsonUnsafe :: Requirements -> String
 jsonUnsafe = jsonArray (jsonString . Text.unpack . unsafeFileText) . Set.toAscList . requirementUnsafe
 
@@ -74,3 +75,10 @@ jsonConflict conflict = jsonObject $
     literal (Package reference) = Text.unpack (pathText reference)
     literal (List items) = "[" ++ intercalate "," (map literal items) ++ "]"
     literal value = jsonValue value
+
+jsonLocation :: Location -> String
+jsonLocation location = jsonObject
+  [ ("file", jsonString (locationSource location))
+  , ("line", show (locationLine location))
+  , ("column", show (locationColumn location))
+  ]

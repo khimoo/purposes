@@ -80,20 +80,99 @@ let
       );
     };
 
+  # The DSL files of props, ordered by path and each once. An entry is a file,
+  # taken whatever its name, or a directory searched for *.dsl files. As in the
+  # compiler's loader, entries whose names start with a dot are skipped and no
+  # symbolic link is followed, so each unsafe module lies where its DSL file's
+  # path says.
+  sources =
+    props:
+    let
+      fail = path: why: throw "purposes: ${toString path}: ${why}";
+      walk =
+        directory:
+        let
+          entries = builtins.readDir directory;
+        in
+        lib.concatMap (
+          name:
+          let
+            path = directory + "/${name}";
+            type = entries.${name};
+          in
+          if lib.hasPrefix "." name then
+            [ ]
+          else if type == "directory" then
+            walk path
+          else if !lib.hasSuffix ".dsl" name then
+            [ ]
+          else if type == "regular" then
+            [ path ]
+          else
+            fail path "is a ${type}; a DSL file must be a regular file"
+        ) (builtins.attrNames entries);
+      given =
+        path:
+        let
+          type = if builtins.pathExists path then builtins.readFileType path else "missing";
+        in
+        if !builtins.isPath path then
+          throw "purposes: props must list paths, got a ${builtins.typeOf path}"
+        else if type == "directory" then
+          walk path
+        else if type == "regular" then
+          [ path ]
+        else if type == "missing" then
+          fail path "no such file or directory"
+        else
+          fail path "is a ${type}; give the file or directory it points to instead";
+    in
+    lib.attrValues (
+      lib.listToAttrs (
+        map (path: lib.nameValuePair (toString path) path) (lib.concatMap given (lib.toList props))
+      )
+    );
+
+  # Compiler arguments for the files from sources. Each file enters the store
+  # on its own, so the report depends on no other file, and keeps its original
+  # path as its name, which places its unsafe files.
+  sourceArguments = lib.concatMap (path: [
+    "--source"
+    (toString path)
+    (builtins.path {
+      inherit path;
+      name = "purposes-source.dsl";
+    })
+  ]);
+
   compile =
     {
       pkgs,
-      src,
-      roots,
-      # An attribute set or a function from each unsafe file name to its module.
+      # DSL files and directories, as for sources.
+      props ? null,
+      # The calls to select, in DSL syntax.
+      purposes ? null,
+      # The single-file form: one DSL file, the calls to select, and optionally
+      # an attribute set or a function from each unsafe file name to its module.
+      src ? null,
+      roots ? null,
       unsafe ? null,
     }:
     let
+      files = sources (if props != null then props else [ src ]);
+      selected = if purposes != null then purposes else roots;
       output = pkgs.runCommand "purposes.json" { } ''
-        ${compiler pkgs}/bin/purposes ${lib.escapeShellArg src} ${lib.escapeShellArgs roots} > "$out"
+        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs (sourceArguments files ++ selected)} > "$out"
       '';
       report = builtins.fromJSON (builtins.readFile output);
       fact = f: f // { path = lib.splitString "." f.path; };
+
+      # The report spells an unsafe file as the directory of the DSL file that
+      # names it, a slash and the name.
+      directories = lib.listToAttrs (
+        map (path: lib.nameValuePair (toString (dirOf path)) (dirOf path)) files
+      );
+      beside = location: directories.${dirOf location} + "/${baseNameOf location}";
       lookup =
         name:
         if builtins.isFunction unsafe then
@@ -102,27 +181,62 @@ let
           unsafe.${name} or null
         else
           null;
-      implementations = map lookup report.forward.unsafe;
-      absent =
-        module:
-        module == null
-        || ((builtins.isPath module || builtins.isString module) && !builtins.pathExists module);
-      missing = builtins.filter (name: absent (lookup name)) report.forward.unsafe;
+      resolve = location: if unsafe == null then beside location else lookup (baseNameOf location);
+
+      at = location: "${location.file}:${toString location.line}:${toString location.column}";
+      rulesWhere =
+        holds:
+        lib.concatStringsSep ", " (
+          lib.unique (map (node: "${node.call.name} at ${at node.location}") (builtins.filter holds report.nodes))
+        );
+      declaredBy = location: rulesWhere (node: builtins.elem location node.direct.unsafe);
+      problem =
+        location:
+        let
+          module = resolve location;
+          type = if builtins.pathExists module then builtins.readFileType module else "missing";
+          name = "unsafe(\"${baseNameOf location}\") of ${declaredBy location}";
+        in
+        if unsafe != null then
+          lib.optional (
+            module == null
+            || ((builtins.isPath module || builtins.isString module) && !builtins.pathExists module)
+          ) "no module for ${name}; pass unsafe as an attribute set or a function that maps each file name to an existing module"
+        else if type == "regular" then
+          [ ]
+        else if type == "missing" then
+          [ "${toString module} does not exist; ${name} names a file beside its DSL file" ]
+        else
+          [ "${toString module} is a ${type}; ${name} must name a regular file beside its DSL file" ];
+      problems = lib.concatMap problem report.forward.unsafe;
+      conflictMessage =
+        c:
+        "${c.path} from ${rulesWhere (node: builtins.any (f: f.path == c.path) node.direct.facts)}";
     in
-    assert lib.assertMsg (roots != [ ]) "purposes: select at least one root";
+    assert lib.assertMsg ((props == null) != (src == null)) "purposes: pass either props or src";
+    assert lib.assertMsg ((purposes == null) != (roots == null)) "purposes: pass either purposes or roots";
+    assert lib.assertMsg (unsafe == null || props == null)
+      "purposes: with props, each unsafe file is the one beside the DSL file that names it; unsafe applies only to src";
+    assert lib.assertMsg (selected != [ ]) "purposes: select at least one purpose";
     assert lib.assertMsg (report.conflicts == [ ])
-      "purposes: conflicts at ${lib.concatMapStringsSep ", " (c: c.path) report.conflicts}";
-    assert lib.assertMsg (missing == [ ])
-      "purposes: no module for ${
-        lib.concatMapStringsSep ", " (name: "unsafe(\"${name}\")") missing
-      }; pass unsafe as an attribute set or a function that maps each file name to an existing module";
+      "purposes: conflicting requirements for ${lib.concatMapStringsSep "; " conflictMessage report.conflicts}";
+    assert lib.assertMsg (problems == [ ]) "purposes: ${lib.concatStringsSep "; " problems}";
     {
-      inherit (report.forward) assumptions unsafe;
+      inherit (report.forward) assumptions;
+      inherit report;
+      # What to review: with a resolver its keys, otherwise the module paths.
+      unsafe = map (if unsafe == null then beside else baseNameOf) report.forward.unsafe;
       module = {
-        imports = [ (moduleFor (map fact report.forward.facts)) ] ++ implementations;
+        imports = [ (moduleFor (map fact report.forward.facts)) ] ++ map resolve report.forward.unsafe;
       };
     };
 in
 {
-  inherit compiler compile moduleFor;
+  inherit
+    compiler
+    compile
+    moduleFor
+    sources
+    sourceArguments
+    ;
 }

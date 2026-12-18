@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,26 +8,36 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def run(file, *args):
+def run(*args, cwd=HERE):
     return subprocess.run(
-        [str(EXECUTABLE), str(file), *args],
-        cwd=HERE,
+        [str(EXECUTABLE), *map(str, args)],
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=False,
     )
 
 
-def output(file, *args):
-    result = run(file, *args)
+def output(*args, cwd=HERE):
+    result = run(*args, cwd=cwd)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def rejected(file, args, message):
-    result = run(file, *args)
+def failure(args, message, cwd=HERE):
+    result = run(*args, cwd=cwd)
     assert result.returncode != 0 and not result.stdout, result
     assert message in result.stderr, result.stderr
+    return result.stderr
+
+
+def rejected(file, args, message):
+    failure([file, *args], message)
+
+
+def literal(text):
+    """A DSL string literal for text without escapes beyond JSON's."""
+    return json.dumps(text)
 
 
 def call(name, *args):
@@ -168,34 +179,51 @@ def main():
             encoding="utf-8",
         )
         enabled = fact("set", "hw.bluetooth", True)
-        both = ["audio.nix", "bluetooth.nix"]
+        # An unsafe file lies beside the source that names it, so the report spells it
+        # with the source's directory. The assumption with the same text stays bare.
+        def beside(name):
+            return f"{temp}/{name}"
+
+        both = [beside("audio.nix"), beside("bluetooth.nix")]
         report = output(source, "desk", "audio")
+        assert report["sources"] == [str(source)]
         assert report["forward"] == leaves([enabled], ["bluetooth.nix"], both)
         assert report["conflicts"] == []
         assert report["satisfied"] == []
         nodes = {node["call"]["name"]: node for node in report["nodes"]}
-        assert nodes["bluetooth"]["direct"] == leaves([enabled], unsafe=["bluetooth.nix"])
+        assert nodes["bluetooth"]["direct"] == leaves([enabled], unsafe=[beside("bluetooth.nix")])
+        assert nodes["bluetooth"]["location"] == {"file": str(source), "line": 1, "column": 1}
         assert nodes["audio"]["direct"] == leaves(unsafe=both)
         assert nodes["audio"]["leaves"] == leaves([enabled], unsafe=both)
         assert nodes["desk"]["direct"] == leaves(assumptions=["bluetooth.nix"])
         assert nodes["desk"]["leaves"] == report["forward"]
 
-        def satisfied(*evidence):
+        def satisfied(*evidence, file=source, cwd=HERE):
             have = [arg for item in ("hw.bluetooth = true", *evidence) for arg in ("--have", item)]
-            return [c["name"] for c in output(source, "desk", *have)["satisfied"]]
+            return [c["name"] for c in output(file, "desk", *have, cwd=cwd)["satisfied"]]
+
+        def unsafe(name):
+            return f"unsafe({literal(beside(name))})"
 
         assert satisfied('assume("bluetooth.nix")') == []
-        assert satisfied('unsafe("bluetooth.nix")') == ["bluetooth"]
-        assert satisfied('unsafe("bluetooth.nix")', 'unsafe("audio.nix")') == ["audio", "bluetooth"]
-        assert satisfied('unsafe("bluetooth.nix")', 'unsafe("audio.nix")', 'assume("bluetooth.nix")') == [
+        assert satisfied('unsafe("bluetooth.nix")') == []
+        assert satisfied(unsafe("bluetooth.nix")) == ["bluetooth"]
+        assert satisfied(unsafe("bluetooth.nix"), unsafe("audio.nix")) == ["audio", "bluetooth"]
+        assert satisfied(unsafe("bluetooth.nix"), unsafe("audio.nix"), 'assume("bluetooth.nix")') == [
             "audio", "bluetooth", "desk",
         ]
         interior = output(
             source, "bluetooth", "--have", "hw.bluetooth = true",
-            "--have", 'unsafe("bluetooth.nix")', "--have", 'unsafe("other.nix")',
+            "--have", unsafe("bluetooth.nix"), "--have", unsafe("other.nix"),
         )["interior"]
-        assert interior == leaves([enabled], unsafe=["bluetooth.nix"])
-        rejected(source, ["desk", "--have", 'unsafe("x/bluetooth.nix")'], "unsafe expects a file name")
+        assert interior == leaves([enabled], unsafe=[beside("bluetooth.nix")])
+        # A source named without a directory keeps bare names, as before sources had paths.
+        bare = output("test.dsl", "desk", "audio", cwd=temp)
+        assert bare["forward"]["unsafe"] == ["audio.nix", "bluetooth.nix"]
+        assert satisfied('unsafe("bluetooth.nix")', file="test.dsl", cwd=temp) == ["bluetooth"]
+        assert satisfied('unsafe("./bluetooth.nix")', file="test.dsl", cwd=temp) == ["bluetooth"]
+        rejected(source, ["desk", "--have", 'unsafe("x/.bluetooth.nix")'], "unsafe expects a file name")
+        rejected(source, ["desk", "--have", 'unsafe("x/")'], "unsafe expects a file name")
         rejected(source, ["desk", "--have", "unsafe(bluetooth)"], "literal string")
 
         for rule, message in (
@@ -226,7 +254,108 @@ def main():
             source.write_text("a<={}\n" + rule, encoding="utf-8")
             rejected(source, ["a"], message)
 
+    projects()
     print("CLI verification passed")
+
+
+def projects():
+    """Rules of many files share one namespace, wherever the files lie."""
+    fixture = [
+        "extra.dsl",
+        "props/audio/audio.dsl",
+        "props/audio/mixer.dsl",
+        "props/base.dsl",
+        "props/forced/forced.dsl",
+        "props/net/bluetooth.dsl",
+        "props/ui/nested/deep/display.dsl",
+        "props/ui/other.dsl",
+    ]
+    selection = ("extra", "audio", "mixer")
+    report = output("--props", "props", "--props", "extra.dsl", *selection)
+    # Hidden entries and files without .dsl are skipped: either would break the load.
+    assert report["sources"] == fixture
+    # Same name in two directories: two files. Same file named twice: once.
+    assert report["forward"]["unsafe"] == [
+        "props/audio/audio.nix", "props/audio/shared.nix", "props/net/shared.nix",
+    ]
+    assert report["forward"]["assumptions"] == ["display"]
+    assert report["conflicts"] == []
+    nodes = {node["call"]["name"]: node for node in report["nodes"]}
+    assert set(nodes) == {"extra", "desktop", "editor", "display", "audio", "mixer", "bluetooth"}
+    assert nodes["display"]["location"] == {
+        "file": "props/ui/nested/deep/display.dsl", "line": 1, "column": 1,
+    }
+    assert nodes["desktop"]["location"] == {"file": "props/base.dsl", "line": 2, "column": 1}
+    assert nodes["mixer"]["direct"]["unsafe"] == ["props/audio/shared.nix"]
+
+    # The order and overlap of the given paths change nothing but the roots.
+    reordered = output(
+        "--props", "extra.dsl", "--props", "props/net", "--props", "./props",
+        "--props", "props/../props/base.dsl", *reversed(selection),
+    )
+    assert reordered["roots"] == list(reversed(report["roots"]))
+    assert {**reordered, "roots": None} == {**report, "roots": None}
+    assert output("props", "editor")["sources"] == fixture[1:]
+
+    # A rule nobody selects adds nothing, so its conflict and missing file stay out.
+    conflict = output("--props", "props", "editor", "other")
+    assert conflict["conflicts"] == [
+        {"path": "test.fonts", "values": ['["a","b","a"]'], "missing": ['"c"']},
+    ]
+    # The compiler never reads an unsafe file; the Nix backend checks that it exists.
+    assert output("--props", "props", "absent")["forward"]["unsafe"] == ["props/absent.nix"]
+
+    evidence = ("--have", "test.bluetooth = true", "--have", 'test.fonts has "a"')
+    def satisfied(location):
+        have = (*evidence, "--have", f"unsafe({literal(location)})")
+        return [c["name"] for c in output("--props", "props", "bluetooth", *have)["satisfied"]]
+    assert satisfied("shared.nix") == []
+    assert satisfied("props/audio/shared.nix") == []
+    assert satisfied("props/net/shared.nix") == ["bluetooth"]
+
+    duplicate = failure(["--props", "props", "--props", "duplicate", "editor"], "duplicate rule editor")
+    assert duplicate.splitlines() == [
+        "duplicate/editor.dsl:2:1: duplicate rule editor",
+        "props/base.dsl:1:1: duplicate rule editor",
+    ]
+    failure(["--props", "missing", "editor"], "missing: no such file or directory")
+    failure(["--props", "links/source", "linked"], "links/source/alias.dsl: is a symbolic link")
+    failure(["--props", "links/source/alias.dsl", "linked"], "is a symbolic link")
+    # A link to a module is the Nix backend's to reject; the compiler only names it.
+    assert output("--props", "links/module", "linked")["forward"]["unsafe"] == ["links/module/linked.nix"]
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "a" / "b").mkdir(parents=True)
+        (root / "real").mkdir()
+        (root / "a" / "caller.dsl").write_text("caller <= { callee, unsafe(\"m.nix\") }\n", encoding="utf-8")
+        (root / "real" / "hidden.dsl").write_text("hidden <= {}\n", encoding="utf-8")
+        os.symlink("../real", root / "a" / "linked")
+        failure(["--props", "a", "caller"], "a/caller.dsl:1:1: in rule caller: undefined call callee", cwd=root)
+        (root / "a" / "b" / "callee.dsl").write_text("\n  callee <= { unsafe(\"m.nix\") }\n", encoding="utf-8")
+        tree = output("--props", ".", "caller", cwd=root)
+        # A linked directory is not walked.
+        assert tree["sources"] == ["a/b/callee.dsl", "a/caller.dsl", "real/hidden.dsl"]
+        assert tree["forward"]["unsafe"] == ["a/m.nix", "a/b/m.nix"]
+        assert output("--props", "a", "caller", cwd=root)["sources"] == ["a/b/callee.dsl", "a/caller.dsl"]
+        located = {n["call"]["name"]: n["location"] for n in tree["nodes"]}
+        assert located["callee"] == {"file": "a/b/callee.dsl", "line": 2, "column": 3}
+
+        (root / "a" / "b" / "broken.dsl").write_text("x <= {\n  p = }\n", encoding="utf-8")
+        failure(["--props", "a", "caller"], "a/b/broken.dsl:2:7: unexpected", cwd=root)
+        (root / "a" / "b" / "broken.dsl").unlink()
+
+        # --source reads one file under a name that places its unsafe files.
+        copy = root / "copy.txt"
+        copy.write_text('named <= { caller, unsafe("n.nix") }\n', encoding="utf-8")
+        named = output("--props", "a", "--source", "/virtual/dir/named.dsl", copy, "named", cwd=root)
+        assert named["sources"] == ["/virtual/dir/named.dsl", "a/b/callee.dsl", "a/caller.dsl"]
+        assert named["forward"]["unsafe"] == ["/virtual/dir/n.nix", "a/m.nix", "a/b/m.nix"]
+        assert {n["call"]["name"]: n["location"]["file"] for n in named["nodes"]}["named"] == "/virtual/dir/named.dsl"
+        failure(
+            ["--source", "a/caller.dsl", copy, "--props", "a", "caller"],
+            "a/caller.dsl: given twice with different text", cwd=root,
+        )
 
 
 if __name__ == "__main__":

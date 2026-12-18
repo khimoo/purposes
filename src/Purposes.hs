@@ -11,7 +11,13 @@ module Purposes
   , ValidationError(..)
   , Error(..)
   , parse
+  , parseSource
   , ruleNames
+  , Location(..)
+  , renderLocation
+  , ruleLocations
+  , ruleLocation
+  , normalizePath
   , validate
   , instantiate
   , relation
@@ -28,6 +34,8 @@ module Purposes
   , parseFact
   , UnsafeFile
   , unsafeFileText
+  , unsafeFileName
+  , unsafeFileDirectory
   , parseUnsafeFile
   , Requirements
   , requirement
@@ -66,6 +74,7 @@ import Text.Parsec ((<|>))
 import Text.Parsec.Language (emptyDef)
 import Text.Parsec.String (Parser)
 import qualified Text.Parsec.Token as Token
+import qualified Text.Parsec.Error as Error
 
 newtype Name = Name Text deriving (Eq, Ord, Show)
 newtype Path = Path (NonEmpty Name) deriving (Eq, Ord, Show)
@@ -82,20 +91,36 @@ data Call a = Call Name [a]
 data Fact a = Assign Path a | Member Path a | Assume a | Unsafe UnsafeFile
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
--- | A file name without directories that ends in @.nix@.
-newtype UnsafeFile = UnsafeFile Text deriving (Eq, Ord, Show)
+-- | A file name that ends in @.nix@, in the directory of the source whose rule
+-- names it. Text given to 'parse' has no path, so its directory is empty.
+data UnsafeFile = UnsafeFile FilePath Text deriving (Eq, Ord, Show)
 
 data Expr = Constant Value | Parameter Name | Sequence [Expr]
 
 data Clause a = Invoke (Call a) | Assert (Fact a)
   deriving (Functor, Foldable, Traversable)
 
-data Rule = Rule Name [Name] [Clause Expr]
+-- | A 1-based line and column in a named source.
+data Location = Location
+  { locationSource :: FilePath
+  , locationLine :: Int
+  , locationColumn :: Int
+  } deriving (Eq, Ord, Show)
+
+data Rule = Rule Location Name [Name] [Clause Expr]
 
 type Rules = Map.Map Name Rule
 
+-- | Rules in declaration order. '(<>)' puts the rules of several sources into
+-- one namespace; 'validate' then rejects a name that two of them define.
 newtype Parsed = Parsed [Rule]
 newtype Validated = Validated Rules
+
+instance Semigroup Parsed where
+  Parsed a <> Parsed b = Parsed (a ++ b)
+
+instance Monoid Parsed where
+  mempty = Parsed []
 
 data Slot = Equality Path | Membership Path | Assumption deriving (Eq, Ord, Show)
 data Requirements = Requirements (Map.Map Slot (Set.Set Value)) (Set.Set UnsafeFile)
@@ -192,8 +217,13 @@ groundedNodes (Grounded _ graph) = graph
 
 newtype ParseError = ParseError P.ParseError deriving Eq
 
+-- | Shows @source:line:column: message@ on one line.
 instance Show ParseError where
-  show (ParseError err) = show err
+  show (ParseError err) = renderLocation (positionLocation (P.errorPos err)) ++ ": " ++ messages
+    where
+      messages = intercalate "; " $ lines $ dropWhile (== '\n') $
+        Error.showErrorMessages "or" "unknown parse error" "expecting" "unexpected" "end of input"
+          (Error.errorMessages err)
 
 data ValidationError
   = DuplicateRule Name
@@ -243,11 +273,36 @@ inRule name message = "in rule " ++ renderName name ++ ": " ++ message
 pathText :: Path -> Text
 pathText (Path names) = Text.intercalate "." (map nameText (NonEmpty.toList names))
 
+renderLocation :: Location -> String
+renderLocation (Location source line column) = source ++ ":" ++ show line ++ ":" ++ show column
+
+positionLocation :: P.SourcePos -> Location
+positionLocation position = Location (P.sourceName position) (P.sourceLine position) (P.sourceColumn position)
+
+-- | Parses text without a path. Its locations name the source @purposes@, and
+-- each unsafe file keeps its bare name.
 parse :: Text -> Either ParseError Parsed
-parse = parseText "purposes" (Parsed <$> P.many ruleParser)
+parse = parseRules "purposes" ""
+
+-- | Parses the source at a path. Locations name the normalized path, and each
+-- @unsafe("f.nix")@ in it becomes the file f.nix in the directory of that path.
+parseSource :: FilePath -> Text -> Either ParseError Parsed
+parseSource path = parseRules source (directoryOf source)
+  where
+    source = normalizePath path
+
+parseRules :: String -> FilePath -> Text -> Either ParseError Parsed
+parseRules source directory = parseText source (Parsed <$> P.many (ruleParser directory))
 
 ruleNames :: Parsed -> [Name]
-ruleNames (Parsed rules) = [name | Rule name _ _ <- rules]
+ruleNames (Parsed rules) = [name | Rule _ name _ _ <- rules]
+
+-- | Every definition in declaration order, including repeated names.
+ruleLocations :: Parsed -> [(Name, Location)]
+ruleLocations (Parsed rules) = [(name, location) | Rule location name _ _ <- rules]
+
+ruleLocation :: Validated -> Name -> Maybe Location
+ruleLocation (Validated rules) name = fmap (\(Rule location _ _ _) -> location) (Map.lookup name rules)
 
 parseName :: Text -> Either ParseError Name
 parseName = parseText "name" nameParser
@@ -258,32 +313,80 @@ parsePath = parseText "path" pathParser
 parseCall :: Text -> Either ParseError (Call Value)
 parseCall = parseText "call" (groundParser (callParser exprParser))
 
+-- | A query names an unsafe file by its location, as 'unsafeFileText' spells it.
 parseFact :: Text -> Either ParseError (Fact Value)
-parseFact = parseText "fact" (groundParser factParser)
+parseFact = parseText "fact" (groundParser (factParser (literal unsafeLocation)))
 
+-- | The location: the directory, a slash and the name, or the bare name when
+-- the directory is empty.
 unsafeFileText :: UnsafeFile -> Text
-unsafeFileText (UnsafeFile file) = file
+unsafeFileText (UnsafeFile directory name) = Text.pack (prefix directory) <> name
+  where
+    prefix "" = ""
+    prefix "/" = "/"
+    prefix path = path ++ "/"
 
+unsafeFileName :: UnsafeFile -> Text
+unsafeFileName (UnsafeFile _ name) = name
+
+unsafeFileDirectory :: UnsafeFile -> FilePath
+unsafeFileDirectory (UnsafeFile directory _) = directory
+
+-- | Parses a location such as @bluetooth.nix@ or @props/net/bluetooth.nix@.
 parseUnsafeFile :: Text -> Either ParseError UnsafeFile
-parseUnsafeFile =
-  either (Left . ParseError) Right . P.parse (P.many P.anyChar >>= either fail pure . unsafeFile) "unsafe file" . Text.unpack
+parseUnsafeFile = parseWhole "unsafe file" (P.many P.anyChar >>= either fail pure . unsafeLocation)
 
--- | Directories, a leading dot or dash, and characters outside ASCII letters,
--- digits, @.@, @_@ and @-@ are rejected, so a resolver can treat the name as a
--- key or join it to one directory.
-unsafeFile :: String -> Either String UnsafeFile
-unsafeFile file = case file of
+unsafeLocation :: String -> Either String UnsafeFile
+unsafeLocation location =
+  either (const (Left (unsafeExpected location))) (Right . UnsafeFile (directoryOf path)) (unsafeName (baseName path))
+  where
+    path = normalizePath location
+    baseName = reverse . takeWhile (/= '/') . reverse
+
+-- | A rule names a file beside its own source, so it gets a bare name only.
+-- Directories, a leading dot or dash, and characters outside ASCII letters,
+-- digits, @.@, @_@ and @-@ are rejected.
+unsafeName :: String -> Either String Text
+unsafeName file = case file of
   first : _
     | ".nix" `isSuffixOf` file && length file > 4 && leading first && all allowed file ->
-        Right (UnsafeFile (Text.pack file))
-  _ -> Left ("unsafe expects a file name such as \"bluetooth.nix\", got " ++ show file)
+        Right (Text.pack file)
+  _ -> Left (unsafeExpected file)
   where
     leading char = isAsciiLower char || isAsciiUpper char || isDigit char || char == '_'
     allowed char = leading char || char == '.' || char == '-'
 
+unsafeExpected :: String -> String
+unsafeExpected file = "unsafe expects a file name such as \"bluetooth.nix\", got " ++ show file
+
+-- | Removes empty and @.@ segments and folds each @..@ into the segment before
+-- it without reading the file system, as Nix does for path values. The current
+-- directory becomes the empty path.
+normalizePath :: FilePath -> FilePath
+normalizePath path = root ++ intercalate "/" (reverse (foldl step [] (splitSlashes path)))
+  where
+    absolute = take 1 path == "/"
+    root = if absolute then "/" else ""
+    step kept segment | segment `elem` ["", "."] = kept
+    step (previous : kept) ".." | previous /= ".." = kept
+    step [] ".." | absolute = []
+    step kept segment = segment : kept
+    splitSlashes text = case break (== '/') text of
+      (segment, []) -> [segment]
+      (segment, _ : rest) -> segment : splitSlashes rest
+
+-- | The directory of a normalized path: empty for a bare name.
+directoryOf :: FilePath -> FilePath
+directoryOf path = case reverse (dropWhile (/= '/') (reverse path)) of
+  "" -> ""
+  "/" -> "/"
+  directory -> init directory
+
 parseText :: String -> Parser a -> Text -> Either ParseError a
-parseText label parser =
-  either (Left . ParseError) Right . P.parse (P.spaces *> parser <* P.eof) label . Text.unpack
+parseText label parser = parseWhole label (P.spaces *> parser <* P.eof)
+
+parseWhole :: String -> Parser a -> Text -> Either ParseError a
+parseWhole label parser = either (Left . ParseError) Right . P.parse parser label . Text.unpack
 
 groundParser :: Traversable t => Parser (t Expr) -> Parser (t Value)
 groundParser parser = parser >>= traverse (either (fail . show) pure . resolve Map.empty)
@@ -339,8 +442,12 @@ exprParser = (Constant . Text <$> stringLiteral)
         (Name "pkgs", _) -> pure (Constant (Package path))
         _ -> fail "a value path must start with pkgs."
 
-factParser :: Parser (Fact Expr)
-factParser = fieldFact <|> memberFact <|> assumption <|> unsafe
+-- | An unsafe argument must be a string literal, so no parameter can supply it.
+literal :: (String -> Either String a) -> Parser a
+literal check = stringLiteral >>= either fail pure . check
+
+factParser :: Parser UnsafeFile -> Parser (Fact Expr)
+factParser unsafeArgument = fieldFact <|> memberFact <|> assumption <|> unsafe
   where
     fieldFact = do
       (field, operation) <- P.try $
@@ -354,29 +461,32 @@ factParser = fieldFact <|> memberFact <|> assumption <|> unsafe
 
     assumption = Assume <$> (keyword "assume" *> parens exprParser)
 
-    unsafe = Unsafe <$> (keyword "unsafe" *> parens (stringLiteral >>= either fail pure . unsafeFile))
+    unsafe = Unsafe <$> (keyword "unsafe" *> parens unsafeArgument)
 
-ruleParser :: Parser Rule
-ruleParser = do
+-- | The unsafe files of these rules lie in the given directory.
+ruleParser :: FilePath -> Parser Rule
+ruleParser directory = do
+  location <- positionLocation <$> P.getPosition
   name <- nameParser
   parameters <- argsParser nameParser
   void (symbol "<=")
   clauses <- P.between (symbol "{") (symbol "}") (P.sepEndBy clause (symbol ","))
-  pure (Rule name parameters clauses)
+  pure (Rule location name parameters clauses)
   where
-    clause = (Assert <$> factParser) <|> (Invoke <$> callParser exprParser)
+    clause = (Assert <$> factParser (literal (fmap (UnsafeFile directory) . unsafeName)))
+      <|> (Invoke <$> callParser exprParser)
 
 validate :: Parsed -> Either ValidationError Validated
 validate (Parsed declarations) = do
-  checkUnique DuplicateRule [name | Rule name _ _ <- declarations]
+  checkUnique DuplicateRule [name | Rule _ name _ _ <- declarations]
   traverse_ checkRule declarations
   traverse_ checkCycle $ stronglyConnComp
-    [(name, name, [callee | Invoke (Call callee _) <- body]) | Rule name _ body <- declarations]
+    [(name, name, [callee | Invoke (Call callee _) <- body]) | Rule _ name _ body <- declarations]
   pure (Validated rules)
   where
-    rules = Map.fromList [(name, rule) | rule@(Rule name _ _) <- declarations]
+    rules = Map.fromList [(name, rule) | rule@(Rule _ name _ _) <- declarations]
 
-    checkRule (Rule name parameters body) = do
+    checkRule (Rule _ name parameters body) = do
       when (name `elem` [Name "assume", Name "unsafe"]) (Left (ReservedRule name))
       checkUnique (DuplicateParameter name) parameters
       traverse_ (checkParameter name) parameters
@@ -413,7 +523,7 @@ findRule :: Rules -> Call a -> Either Error Rule
 findRule rules (Call name arguments) =
   case Map.lookup name rules of
     Nothing -> Left (UndefinedCall name)
-    Just rule@(Rule _ parameters _)
+    Just rule@(Rule _ _ parameters _)
       | length parameters == length arguments -> Right rule
       | otherwise -> Left (ArityMismatch name (length parameters) (length arguments))
 
@@ -435,7 +545,7 @@ expand rules graph call@(Call _ arguments) =
   case Map.lookup call graph of
     Just node -> pure (graph, nodeLeaves node)
     Nothing -> do
-      Rule _ parameters body <- findRule rules call
+      Rule _ _ parameters body <- findRule rules call
       let bindings = Map.fromList (zip parameters arguments)
       clauses <- traverse (traverse (resolve bindings)) body
       let children = nubOrd [child | Invoke child <- clauses]
