@@ -11,6 +11,7 @@ module Purposes
   , ValidationError(..)
   , Error(..)
   , parse
+  , ruleNames
   , validate
   , instantiate
   , relation
@@ -29,6 +30,8 @@ module Purposes
   , requirement
   , requirementFacts
   , requirementAssumptions
+  , Conflict(..)
+  , conflictDetails
   , conflicts
   , Query(..)
   , Purposes
@@ -63,7 +66,8 @@ import qualified Text.Parsec.Token as Token
 newtype Name = Name Text deriving (Eq, Ord, Show)
 newtype Path = Path (NonEmpty Name) deriving (Eq, Ord, Show)
 
-data Value = Text String | Number Integer | Boolean Bool | Package Path
+-- | A 'List' is an exact finite sequence: order and multiplicity matter.
+data Value = Text String | Number Integer | Boolean Bool | Package Path | List [Value]
   deriving (Eq, Ord, Show)
 
 data Call a = Call Name [a]
@@ -72,7 +76,7 @@ data Call a = Call Name [a]
 data Fact a = Assign Path a | Member Path a | Assume a
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
-data Expr = Constant Value | Parameter Name
+data Expr = Constant Value | Parameter Name | Sequence [Expr]
 
 data Clause a = Invoke (Call a) | Assert (Fact a)
   deriving (Functor, Foldable, Traversable)
@@ -88,13 +92,23 @@ data Slot = Equality Path | Membership Path | Assumption deriving (Eq, Ord, Show
 newtype Requirements = Requirements (Map.Map Slot (Set.Set Value)) deriving (Eq, Show)
 
 instance Semigroup Requirements where
-  Requirements a <> Requirements b = Requirements (Map.unionWith Set.union a b)
+  Requirements a <> Requirements b = normalize (Map.unionWith Set.union a b)
 
 instance Monoid Requirements where
   mempty = Requirements Map.empty
 
-instance Join Requirements where
-  below (Requirements a) (Requirements b) = Map.isSubmapOfBy Set.isSubsetOf a b
+instance Join Requirements
+
+-- | Drops each membership that an exact list at the same path already contains,
+-- so @p has x@ is below @p = [x]@ under the join order.
+normalize :: Map.Map Slot (Set.Set Value) -> Requirements
+normalize rows = Requirements (Map.filter (not . Set.null) (Map.mapWithKey prune rows))
+  where
+    prune (Membership path) members = Set.filter (not . listed path) members
+    prune _ values = values
+    listed path member = any (contains member) (Map.findWithDefault Set.empty (Equality path) rows)
+    contains member (List items) = member `elem` items
+    contains _ _ = False
 
 requirement :: Fact Value -> Requirements
 requirement fact = case fact of
@@ -116,9 +130,25 @@ requirementFacts (Requirements rows) =
 requirementAssumptions :: Requirements -> Set.Set Value
 requirementAssumptions (Requirements rows) = Map.findWithDefault Set.empty Assumption rows
 
+-- | A path whose exact values disagree, or whose members its exact value lacks.
+data Conflict = Conflict
+  { conflictPath :: Path
+  , conflictValues :: Set.Set Value
+  , conflictMissing :: Set.Set Value
+  } deriving (Eq, Show)
+
 conflicts :: Requirements -> [(Path, Set.Set Value)]
-conflicts (Requirements rows) =
-  [(path, values) | (Equality path, values) <- Map.toAscList rows, Set.size values > 1]
+conflicts requirements =
+  [(conflictPath conflict, conflictValues conflict) | conflict <- conflictDetails requirements]
+
+conflictDetails :: Requirements -> [Conflict]
+conflictDetails (Requirements rows) =
+  [ Conflict path values missing
+  | (Equality path, values) <- Map.toAscList rows
+  -- Normalization already removed every member that some exact list contains.
+  , let missing = Map.findWithDefault Set.empty (Membership path) rows
+  , Set.size values > 1 || not (Set.null missing)
+  ]
 
 data Query = Query
   { queryRoots :: [Call Value]
@@ -202,6 +232,9 @@ pathText (Path names) = Text.intercalate "." (map nameText (NonEmpty.toList name
 parse :: Text -> Either ParseError Parsed
 parse = parseText "purposes" (Parsed <$> P.many ruleParser)
 
+ruleNames :: Parsed -> [Name]
+ruleNames (Parsed rules) = [name | Rule name _ _ <- rules]
+
 parseName :: Text -> Either ParseError Name
 parseName = parseText "name" nameParser
 
@@ -251,6 +284,7 @@ callParser item = Call <$> nameParser <*> argsParser item
 exprParser :: Parser Expr
 exprParser = (Constant . Text <$> Token.stringLiteral (Token.makeTokenParser emptyDef))
   <|> (Constant . Number <$> integer)
+  <|> (Sequence <$> P.between (symbol "[") (symbol "]") (P.sepBy exprParser (symbol ",")))
   <|> named
   where
     integer = lexeme $ do
@@ -320,6 +354,7 @@ validate (Parsed declarations) = do
         Assert _ -> pure ()
       where
         checkValue (Constant _) = pure ()
+        checkValue (Sequence items) = traverse_ checkValue items
         checkValue (Parameter parameter) =
           unless (Set.member parameter parameters) $
             Left (InvalidRule name (UnboundParameter parameter))
@@ -345,6 +380,7 @@ findRule rules (Call name arguments) =
 
 resolve :: Map.Map Name Value -> Expr -> Either Error Value
 resolve _ (Constant value) = Right value
+resolve bindings (Sequence items) = List <$> traverse (resolve bindings) items
 resolve bindings (Parameter name) =
   maybe (Left (UnboundParameter name)) Right (Map.lookup name bindings)
 

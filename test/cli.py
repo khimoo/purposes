@@ -92,6 +92,19 @@ def main():
     assert candidate_only["forward"] == {"facts": [], "assumptions": []}
     assert [node["call"] for node in candidate_only["nodes"]] == [call("editor")]
 
+    fonts = output(
+        example, 'fonts("Iosevka")',
+        "--have", 'fonts.monospace = ["Iosevka", "Noto Sans Mono"]',
+    )
+    assert fonts["forward"] == {
+        "facts": [fact("set", "fonts.monospace", ["Iosevka", "Noto Sans Mono"])],
+        "assumptions": [],
+    }
+    assert fonts["satisfied"] == [call("fonts", "Iosevka")]
+    assert output(
+        example, 'fonts("Iosevka")', "--have", 'fonts.monospace = ["Noto Sans Mono", "Iosevka"]',
+    )["satisfied"] == []
+
     rejected(example, ["missing"], "undefined call")
     rejected(example, ["ssh"], "arity error")
     rejected(example, ["editor", "--candidate", "missing"], "undefined call")
@@ -125,6 +138,35 @@ def main():
             "assumptions": [],
         }
 
+        source.write_text(
+            'exact(x) <= { p = [x, [], [1, pkgs.a], x] }\n'
+            'wants <= { p has "x" }\n'
+            'nested <= { [1, pkgs.a] in p }\n'
+            'extra <= { p has 2 }\n',
+            encoding="utf-8",
+        )
+        exact = fact("set", "p", ["x", [], [1, {"ref": "pkgs.a"}], "x"])
+        report = output(
+            source, 'exact("x")', "--candidate", "wants", "--candidate", "nested",
+            "--have", 'p = ["x", [], [1, pkgs.a], "x"]', "--have", 'p has "x"',
+        )
+        assert report["forward"] == {"facts": [exact], "assumptions": []}
+        assert report["interior"] == report["forward"]
+        assert report["satisfied"] == [call("exact", "x"), call("nested"), call("wants")]
+        assert report["conflicts"] == []
+        member_only = output(source, "--candidate", 'exact("x")', "--candidate", "wants", "--have", 'p has "x"')
+        assert member_only["satisfied"] == [call("wants")]
+
+        report = output(source, 'exact("y")', "extra", "--have", 'p = ["y", [], [1, pkgs.a]]')
+        assert report["satisfied"] == []
+        assert report["conflicts"] == [
+            {"path": "p", "values": ['["y",[],[1,pkgs.a],"y"]'], "missing": ["2"]},
+        ]
+        assert report["forward"] == {
+            "facts": [fact("set", "p", ["y", [], [1, {"ref": "pkgs.a"}], "y"]), fact("member", "p", 2)],
+            "assumptions": [],
+        }
+
         for rule, message in (
             ("a<={}", "duplicate rule"),
             ("b(p,p)<={}", "duplicate parameter"),
@@ -134,6 +176,8 @@ def main():
             ("b<={c} c<={b}", "cycle"),
             ("b<={x=y}", "unbound parameter"),
             ("b<={x=}", "unexpected"),
+            ("b<={x=[y]}", "unbound parameter"),
+            ("b<={x=[1,}", "unexpected"),
         ):
             source.write_text("a<={}\n" + rule, encoding="utf-8")
             rejected(source, ["a"], message)

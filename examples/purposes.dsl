@@ -7,3 +7,4 @@ ssh(p) <= {
   p in firewall.ports
 }
 sync <= { ssh(22), assume("peer reachable") }
+fonts(primary) <= { fonts.monospace = [primary, "Noto Sans Mono"] }

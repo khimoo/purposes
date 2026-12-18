@@ -15,6 +15,7 @@ main = do
   invalidStages
   groundingAndRelation
   conflictReporting
+  exactLists
   putStrLn "Library API verification passed"
 
 invalidStages :: IO ()
@@ -131,6 +132,93 @@ conflictReporting = do
     (Set.fromList [fact | fact@(Member _ _) <- requirementFacts leaves])
   equal "requirements union is idempotent" leaves (leaves <> leaves)
   equal "requirements union has an identity" leaves (mempty <> leaves)
+
+exactLists :: IO ()
+exactLists = do
+  parsed <- right (parse source)
+  fonts <- right (parseName "fonts")
+  exact <- right (parseName "exact")
+  wants <- right (parseName "wants")
+  nested <- right (parseName "nested")
+  extra <- right (parseName "extra")
+  scalar <- right (parseName "scalar")
+  equal "rule names in declaration order" [fonts, exact, wants, nested, extra, scalar] (ruleNames parsed)
+  validated <- right (validate parsed)
+  mono <- right (parsePath "fonts.monospace")
+  p <- right (parsePath "p")
+  q <- right (parsePath "q")
+  noto <- right (parsePath "pkgs.noto")
+  let fontsCall = Call fonts [Text "Iosevka"]
+      exactCall = Call exact []
+      wantsCall = Call wants []
+      nestedCall = Call nested []
+      exactList = List [Number 1, List [Number 2], Number 1]
+      expectedFonts = List
+        [Text "Iosevka", Text "Noto", List [], List [Number 1, List [Boolean True]], Package noto]
+  grounded <- right (instantiate validated (Query [fontsCall] [exactCall, wantsCall, nestedCall] mempty))
+  let connection = relation grounded
+      satisfied have = purposeCalls (Galois.upper connection (foldMap requirement have))
+      forward calls = right (selectPurposes grounded calls) >>= pure . Galois.lower connection
+  fontsLeaves <- forward [fontsCall]
+  equal "an implied member is shown only through its exact list" [Assign mono expectedFonts]
+    (requirementFacts fontsLeaves)
+
+  equal "an exact list satisfies its members" (Set.fromList [exactCall, wantsCall, nestedCall])
+    (satisfied [Assign p exactList])
+  equal "a member does not satisfy an exact list" (Set.singleton wantsCall) (satisfied [Member p (Number 1)])
+  equal "a reordered list keeps its members but not the equality" (Set.fromList [wantsCall, nestedCall])
+    (satisfied [Assign p (List [Number 1, Number 1, List [Number 2]])])
+  equal "a list without the duplicate keeps its members but not the equality" (Set.fromList [wantsCall, nestedCall])
+    (satisfied [Assign p (List [List [Number 2], Number 1])])
+  equal "membership does not look inside nested lists" Set.empty (satisfied [Assign p (List [List [Number 1, List [Number 2]]])])
+  equal "a scalar is not a list" Set.empty (satisfied [Assign p (Number 1)])
+
+  let exactly = requirement (Assign p exactList)
+      member = requirement (Member p (Number 1))
+      other = requirement (Member p (Number 3))
+      samples = [mempty, exactly, member, other, requirement (Assign p (List [])), exactly <> other]
+  equal "a listed member is below its list" True (Galois.below member exactly)
+  equal "a list is not below its member" False (Galois.below exactly member)
+  equal "joining a listed member changes nothing" exactly (member <> exactly)
+  forM_ [(x, y, z) | x <- samples, y <- samples, z <- samples] $ \(x, y, z) -> do
+    equal "union is idempotent" x (x <> x)
+    equal "union is commutative" (x <> y) (y <> x)
+    equal "union is associative" ((x <> y) <> z) (x <> (y <> z))
+    equal "below follows the join" (x <> y == y) (Galois.below x y)
+
+  conflicting <- right (instantiate validated (Query [exactCall, Call extra [], Call scalar []] [] mempty))
+  let leaves = Galois.lower (relation conflicting) (rootPurposes conflicting)
+  equal "missing members conflict across roots"
+    [ Conflict p (Set.singleton exactList) (Set.singleton (Number 3))
+    , Conflict q (Set.singleton (Number 1)) (Set.singleton (Number 1))
+    ]
+    (conflictDetails leaves)
+  equal "conflicts project the details" [(p, Set.singleton exactList), (q, Set.singleton (Number 1))]
+    (conflicts leaves)
+  equal "order and multiplicity distinguish exact lists"
+    [(p, Set.fromList [List [Number 1, Number 2], List [Number 2, Number 1], List [Number 1]])]
+    (conflicts (foldMap (requirement . Assign p . List . map Number) [[1, 2], [2, 1], [1]]))
+
+  equal "a ground list argument" (Right (Call fonts [List [Text "x", List []]])) (parseCall "fonts([\"x\", []])")
+  expectLeft "bare parameter in a ground list" (parseFact "p = [x]")
+  expectLeft "unterminated list" (parse "a <= { p = [1, }")
+  unbound <- right (parse "a <= { p = [[x]] }")
+  a <- right (parseName "a")
+  x <- right (parseName "x")
+  expectError "unbound parameter inside a list" (InvalidRule a (UnboundParameter x)) (validate unbound)
+  where
+    source = Text.unlines
+      [ "fonts(font) <= {"
+      , "  fonts.monospace = [font, \"Noto\", [], [1, [true]], pkgs.noto],"
+      , "  fonts.monospace has font,"
+      , "  [] in fonts.monospace,"
+      , "}"
+      , "exact <= { p = [1, [2], 1] }"
+      , "wants <= { p has 1 }"
+      , "nested <= { [2] in p }"
+      , "extra <= { p has 3, p has 1 }"
+      , "scalar <= { q = 1, q has 1 }"
+      ]
 
 right :: Show e => Either e a -> IO a
 right = either (fail . show) pure

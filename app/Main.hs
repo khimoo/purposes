@@ -64,7 +64,7 @@ jsonReport query grounded = jsonObject
   , ("satisfied", calls (upper connection have))
   , ("closure", calls (closure connection roots))
   , ("interior", jsonLeaves (interior connection have))
-  , ("conflicts", jsonArray jsonConflict (conflicts leaves))
+  , ("conflicts", jsonArray jsonConflict (conflictDetails leaves))
   , ("nodes", jsonArray jsonNode (Map.toAscList (groundedNodes grounded)))
   ]
   where
@@ -97,6 +97,7 @@ jsonValue (Text value) = jsonString value
 jsonValue (Number value) = show value
 jsonValue (Boolean value) = if value then "true" else "false"
 jsonValue (Package reference) = jsonObject [("ref", jsonPath reference)]
+jsonValue (List items) = jsonArray jsonValue items
 
 jsonPath :: Path -> String
 jsonPath = jsonString . Text.unpack . pathText
@@ -117,11 +118,17 @@ jsonLeaves requirements = jsonObject
     render operation path value = jsonObject
       [("op", jsonString operation), ("path", jsonPath path), ("value", jsonValue value)]
 
-jsonConflict :: (Path, Set.Set Value) -> String
-jsonConflict (path, values) = jsonObject
-  [("path", jsonPath path), ("values", jsonArray (jsonString . literal) (Set.toAscList values))]
+jsonConflict :: Conflict -> String
+jsonConflict conflict = jsonObject $
+  [ ("path", jsonPath (conflictPath conflict))
+  , ("values", literals (conflictValues conflict))
+  ]
+  ++ [("missing", literals missing) | not (Set.null missing)]
   where
+    missing = conflictMissing conflict
+    literals = jsonArray (jsonString . literal) . Set.toAscList
     literal (Package reference) = Text.unpack (pathText reference)
+    literal (List items) = "[" ++ intercalate "," (map literal items) ++ "]"
     literal value = jsonValue value
 
 jsonNode :: (Call Value, Node) -> String
