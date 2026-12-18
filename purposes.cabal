@@ -13,7 +13,7 @@ extra-source-files:
     test/cli.py
 
 library
-    exposed-modules: Purposes, Galois
+    exposed-modules: Purposes, Purposes.JSON, Galois
     hs-source-dirs: src
     build-depends:
         base >=4.15 && <5,

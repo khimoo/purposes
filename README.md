@@ -40,3 +40,34 @@ Instantiating a query checks each root and candidate, then expands their depende
 Use `selectPurposes` to check a custom set of calls against the grounded graph. `lower` raises `PurposeOutsideUniverse` if the selection contains a call outside that relation's graph. Use `purposeCalls`, `requirementFacts`, `requirementAssumptions`, and `conflicts` to read results. `conflictDetails` also gives each conflict's missing members. `ruleNames` lists the rules a parsed source declares, in declaration order.
 
 The `Galois` module also exposes the generic finite relation operations.
+
+## Use a Nix module
+
+Add `inputs.purposes.url = "github:khimoo/purposes";` to your flake. The compiler and Nix backend ship together. This repository defines the DSL, its semantics and the compiler report format.
+
+Save a rule in `access.dsl` alongside the flake.
+
+```text
+access(port) <= {
+  services.openssh.enable = true,
+  networking.firewall.allowedTCPPorts has port
+}
+```
+
+Use the package set for the machine running the compiler. Add the resulting module to the target system.
+
+```nix
+let
+  plan = inputs.purposes.lib.compile {
+    inherit pkgs;
+    src = ./access.dsl;
+    roots = [ "access(22)" ];
+  };
+in {
+  imports = [ plan.module ];
+}
+```
+
+Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A root conflict stops evaluation. The module resolves package references with the target package set and checks the merged option values through assertions. Inspect `plan.assumptions` separately. The module cannot verify an external assumption.
+
+For a custom planner, `Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.
