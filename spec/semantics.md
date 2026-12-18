@@ -19,27 +19,29 @@ A target module resolves them against its package set.
 
 ## Requirements
 
-Represent a requirement R by three finite sets.
+Represent a requirement R by four finite sets.
 
 - E contains pairs (path, value) for exact assignments.
 - M contains pairs (path, value) for membership.
 - A contains the explicit external assumptions.
+- U contains the names of unsafe files.
 
 Write L(E) for all pairs (p, x) where E assigns a list to p and x is a
 top-level element of that list. A nested list counts as one element.
-The normal form is (E, M ∖ L(E), A). Thus assigning [1, 2] entails membership
+The normal form is (E, M ∖ L(E), A, U). Thus assigning [1, 2] entails membership
 of 1. Knowing both members leaves order, multiplicity and other members open.
 
-Define R ⊔ S by taking componentwise union and normalizing. The empty triple
-is the identity ⊥. The join is commutative, associative and idempotent.
+Define R ⊔ S by taking componentwise union and normalizing. The empty
+requirement is the identity ⊥. The join is commutative, associative and idempotent.
 Normalization can safely discard an implied membership because later unions
 retain the assignment that implies it. Define R ≤ S iff R ⊔ S = S on normal
-forms. Equivalently, compare (E, M ∪ L(E), A) by componentwise inclusion.
+forms. Equivalently, compare (E, M ∪ L(E), A, U) by componentwise inclusion.
 
 A path conflicts if it has distinct exact assignments, or if it has an
 exact assignment and a residual membership after normalization. Scalars
 entail no memberships. Without an exact assignment, any finite collection
-of members is consistent. A conflict stays in the algebra for diagnostics.
+of members is consistent. Assumptions and unsafe files never conflict.
+A conflict stays in the algebra for diagnostics.
 The Nix backend rejects conflicting selections before emitting their values.
 
 ## Galois connection
@@ -55,8 +57,26 @@ S ⊆ G(R). Hence F is left adjoint to G. The closure G ∘ F adds all calls
 entailed by the selection. The interior F ∘ G retains the requirements
 supported by satisfied calls. Both operations are monotone and idempotent.
 
-Assumptions participate in the order. G needs explicit evidence for each
-assumption. Generating a configuration supplies no such evidence.
+Assumptions and unsafe files participate in the order. G needs explicit
+evidence for each of them. Generating a configuration supplies no such
+evidence. An assumption is never evidence of an unsafe file with the same
+text, and an unsafe file is never evidence of such an assumption.
+
+## Unsafe files
+
+`unsafe("f.nix")` adds f.nix to U. The name is a literal that ends in `.nix`,
+starts with an ASCII letter, digit or underscore, and contains only ASCII
+letters, digits, dots, underscores and hyphens. It contains no directory, and
+no parameter can supply it. The compiler never reads the file. The file stands
+for a module that a person writes and checks. The algebra tracks which calls
+depend on it, but not what it sets.
+
+A backend must map each selected name to a module through an explicit
+resolver from the caller. It must reject a selection with an unmapped name,
+include each mapped module once, and still check E and M on the final merged
+value. These checks catch an unsafe module that changes a value in E or M.
+The module remains trusted code. It can set options outside E and M and act
+outside option values.
 
 ## Shared behavior
 
@@ -64,12 +84,12 @@ For a consistent selection, emit each exact value once. For a path with
 only memberships, contribute each required member once in any order.
 Check equality or membership again on the final merged option. Other
 modules may add elements when only membership is required. Return the
-deduplicated assumptions for the caller to verify.
+deduplicated assumptions and unsafe file names for the caller to verify.
 
 The shared cases cover the forward behavior for acyclic named rules over
 a single option p. A string term calls a rule. A one-key object specifies
 a set, member or assume clause. Each case selects roots and expects an exact
 value, an unordered collection of members, or a conflict. Omitted assumptions
 default to the empty set. Cases use boolean, string, small integer and list
-values. Package identity, validation of unused rules and reverse queries
-are outside this shared subset.
+values. Package identity, validation of unused rules, reverse queries and
+unsafe files are outside this shared subset.

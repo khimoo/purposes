@@ -1,5 +1,5 @@
 module Purposes.JSON
-  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonLeaves, jsonConflict ) where
+  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict ) where
 
 import Data.Char (ord)
 import Data.List (intercalate)
@@ -45,6 +45,7 @@ jsonLeaves :: Requirements -> String
 jsonLeaves requirements = jsonObject
   [ ("facts", jsonFacts requirements)
   , ("assumptions", jsonArray jsonValue (Set.toAscList (requirementAssumptions requirements)))
+  , ("unsafe", jsonUnsafe requirements)
   ]
 
 jsonFacts :: Requirements -> String
@@ -53,8 +54,13 @@ jsonFacts = jsonArray id . mapMaybe field . requirementFacts
     field (Assign path value) = Just (render "set" path value)
     field (Member path value) = Just (render "member" path value)
     field (Assume _) = Nothing
+    field (Unsafe _) = Nothing
     render operation path value = jsonObject
       [("op", jsonString operation), ("path", jsonPath path), ("value", jsonValue value)]
+
+-- | The unsafe file names in ascending order.
+jsonUnsafe :: Requirements -> String
+jsonUnsafe = jsonArray (jsonString . Text.unpack . unsafeFileText) . Set.toAscList . requirementUnsafe
 
 jsonConflict :: Conflict -> String
 jsonConflict conflict = jsonObject $

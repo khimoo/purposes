@@ -26,10 +26,14 @@ module Purposes
   , parseCall
   , Fact(..)
   , parseFact
+  , UnsafeFile
+  , unsafeFileText
+  , parseUnsafeFile
   , Requirements
   , requirement
   , requirementFacts
   , requirementAssumptions
+  , requirementUnsafe
   , Conflict(..)
   , conflictDetails
   , conflicts
@@ -45,11 +49,11 @@ module Purposes
 
 import Control.Exception (Exception, throw)
 import Control.Monad (foldM, unless, void, when)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isAsciiLower, isAsciiUpper, isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (traverse_)
 import Data.Graph (SCC(..), stronglyConnComp)
-import Data.List (intercalate)
+import Data.List (intercalate, isSuffixOf)
 import Data.List.NonEmpty (NonEmpty(..))
 import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
@@ -73,8 +77,13 @@ data Value = Text String | Number Integer | Boolean Bool | Package Path | List [
 data Call a = Call Name [a]
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
-data Fact a = Assign Path a | Member Path a | Assume a
+-- | 'Unsafe' names a manually written module that the compiler never reads.
+-- It holds no value, so parameters cannot reach it.
+data Fact a = Assign Path a | Member Path a | Assume a | Unsafe UnsafeFile
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
+
+-- | A file name without directories that ends in @.nix@.
+newtype UnsafeFile = UnsafeFile Text deriving (Eq, Ord, Show)
 
 data Expr = Constant Value | Parameter Name | Sequence [Expr]
 
@@ -89,20 +98,21 @@ newtype Parsed = Parsed [Rule]
 newtype Validated = Validated Rules
 
 data Slot = Equality Path | Membership Path | Assumption deriving (Eq, Ord, Show)
-newtype Requirements = Requirements (Map.Map Slot (Set.Set Value)) deriving (Eq, Show)
+data Requirements = Requirements (Map.Map Slot (Set.Set Value)) (Set.Set UnsafeFile)
+  deriving (Eq, Show)
 
 instance Semigroup Requirements where
-  Requirements a <> Requirements b = normalize (Map.unionWith Set.union a b)
+  Requirements a u <> Requirements b v = Requirements (normalize (Map.unionWith Set.union a b)) (Set.union u v)
 
 instance Monoid Requirements where
-  mempty = Requirements Map.empty
+  mempty = Requirements Map.empty Set.empty
 
 instance Join Requirements
 
 -- | Drops each membership that an exact list at the same path already contains,
 -- so @p has x@ is below @p = [x]@ under the join order.
-normalize :: Map.Map Slot (Set.Set Value) -> Requirements
-normalize rows = Requirements (Map.filter (not . Set.null) (Map.mapWithKey prune rows))
+normalize :: Map.Map Slot (Set.Set Value) -> Map.Map Slot (Set.Set Value)
+normalize rows = Map.filter (not . Set.null) (Map.mapWithKey prune rows)
   where
     prune (Membership path) members = Set.filter (not . listed path) members
     prune _ values = values
@@ -115,12 +125,13 @@ requirement fact = case fact of
   Assign path value -> one (Equality path) value
   Member path value -> one (Membership path) value
   Assume value -> one Assumption value
+  Unsafe file -> Requirements Map.empty (Set.singleton file)
   where
-    one slot value = Requirements (Map.singleton slot (Set.singleton value))
+    one slot value = Requirements (Map.singleton slot (Set.singleton value)) Set.empty
 
 -- | Assignments and memberships in path and value order within each kind.
 requirementFacts :: Requirements -> [Fact Value]
-requirementFacts (Requirements rows) =
+requirementFacts (Requirements rows _) =
   [fact value | (slot, values) <- Map.toAscList rows, fact <- fieldFact slot, value <- Set.toAscList values]
   where
     fieldFact (Equality path) = [Assign path]
@@ -128,7 +139,10 @@ requirementFacts (Requirements rows) =
     fieldFact Assumption = []
 
 requirementAssumptions :: Requirements -> Set.Set Value
-requirementAssumptions (Requirements rows) = Map.findWithDefault Set.empty Assumption rows
+requirementAssumptions (Requirements rows _) = Map.findWithDefault Set.empty Assumption rows
+
+requirementUnsafe :: Requirements -> Set.Set UnsafeFile
+requirementUnsafe (Requirements _ files) = files
 
 -- | A path whose exact values disagree, or whose members its exact value lacks.
 data Conflict = Conflict
@@ -142,7 +156,7 @@ conflicts requirements =
   [(conflictPath conflict, conflictValues conflict) | conflict <- conflictDetails requirements]
 
 conflictDetails :: Requirements -> [Conflict]
-conflictDetails (Requirements rows) =
+conflictDetails (Requirements rows _) =
   [ Conflict path values missing
   | (Equality path, values) <- Map.toAscList rows
   -- Normalization already removed every member that some exact list contains.
@@ -247,6 +261,26 @@ parseCall = parseText "call" (groundParser (callParser exprParser))
 parseFact :: Text -> Either ParseError (Fact Value)
 parseFact = parseText "fact" (groundParser factParser)
 
+unsafeFileText :: UnsafeFile -> Text
+unsafeFileText (UnsafeFile file) = file
+
+parseUnsafeFile :: Text -> Either ParseError UnsafeFile
+parseUnsafeFile =
+  either (Left . ParseError) Right . P.parse (P.many P.anyChar >>= either fail pure . unsafeFile) "unsafe file" . Text.unpack
+
+-- | Directories, a leading dot or dash, and characters outside ASCII letters,
+-- digits, @.@, @_@ and @-@ are rejected, so a resolver can treat the name as a
+-- key or join it to one directory.
+unsafeFile :: String -> Either String UnsafeFile
+unsafeFile file = case file of
+  first : _
+    | ".nix" `isSuffixOf` file && length file > 4 && leading first && all allowed file ->
+        Right (UnsafeFile (Text.pack file))
+  _ -> Left ("unsafe expects a file name such as \"bluetooth.nix\", got " ++ show file)
+  where
+    leading char = isAsciiLower char || isAsciiUpper char || isDigit char || char == '_'
+    allowed char = leading char || char == '.' || char == '-'
+
 parseText :: String -> Parser a -> Text -> Either ParseError a
 parseText label parser =
   either (Left . ParseError) Right . P.parse (P.spaces *> parser <* P.eof) label . Text.unpack
@@ -281,8 +315,11 @@ argsParser item = P.option [] (parens (P.sepBy item (symbol ",")))
 callParser :: Parser a -> Parser (Call a)
 callParser item = Call <$> nameParser <*> argsParser item
 
+stringLiteral :: Parser String
+stringLiteral = Token.stringLiteral (Token.makeTokenParser emptyDef)
+
 exprParser :: Parser Expr
-exprParser = (Constant . Text <$> Token.stringLiteral (Token.makeTokenParser emptyDef))
+exprParser = (Constant . Text <$> stringLiteral)
   <|> (Constant . Number <$> integer)
   <|> (Sequence <$> P.between (symbol "[") (symbol "]") (P.sepBy exprParser (symbol ",")))
   <|> named
@@ -303,7 +340,7 @@ exprParser = (Constant . Text <$> Token.stringLiteral (Token.makeTokenParser emp
         _ -> fail "a value path must start with pkgs."
 
 factParser :: Parser (Fact Expr)
-factParser = fieldFact <|> memberFact <|> assumption
+factParser = fieldFact <|> memberFact <|> assumption <|> unsafe
   where
     fieldFact = do
       (field, operation) <- P.try $
@@ -316,6 +353,8 @@ factParser = fieldFact <|> memberFact <|> assumption
       pure (Member field value)
 
     assumption = Assume <$> (keyword "assume" *> parens exprParser)
+
+    unsafe = Unsafe <$> (keyword "unsafe" *> parens (stringLiteral >>= either fail pure . unsafeFile))
 
 ruleParser :: Parser Rule
 ruleParser = do
@@ -338,7 +377,7 @@ validate (Parsed declarations) = do
     rules = Map.fromList [(name, rule) | rule@(Rule name _ _) <- declarations]
 
     checkRule (Rule name parameters body) = do
-      when (name == Name "assume") (Left (ReservedRule name))
+      when (name `elem` [Name "assume", Name "unsafe"]) (Left (ReservedRule name))
       checkUnique (DuplicateParameter name) parameters
       traverse_ (checkParameter name) parameters
       traverse_ (checkClause name (Set.fromList parameters)) body

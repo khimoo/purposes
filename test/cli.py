@@ -37,6 +37,10 @@ def fact(op, path, value):
     return {"op": op, "path": path, "value": value}
 
 
+def leaves(facts=(), assumptions=(), unsafe=()):
+    return {"facts": list(facts), "assumptions": list(assumptions), "unsafe": list(unsafe)}
+
+
 def main():
     example = HERE.parent / "examples" / "purposes.dsl"
     development = 'development("Iosevka")'
@@ -54,19 +58,16 @@ def main():
     editor = fact("member", "environment.systemPackages", {"ref": "pkgs.neovim"})
 
     report = output(example, development, "--candidate", "sync", *ssh_facts)
-    assert report["forward"] == {
-        "facts": [ssh_leaves[0], terminal, editor, *ssh_leaves[1:]],
-        "assumptions": [],
-    }
+    assert report["forward"] == leaves([ssh_leaves[0], terminal, editor, *ssh_leaves[1:]])
     assert report["satisfied"] == [call("ssh", 22)]
     nodes = {node["call"]["name"]: node for node in report["nodes"]}
     assert nodes["development"]["calls"] == [
         call("editor"), call("terminal", "Iosevka"), call("ssh", 22),
     ]
-    assert nodes["development"]["direct"] == {"facts": [], "assumptions": []}
+    assert nodes["development"]["direct"] == leaves()
     assert nodes["sync"]["calls"] == [call("ssh", 22)]
-    assert nodes["sync"]["direct"] == {"facts": [], "assumptions": ["peer reachable"]}
-    assert nodes["sync"]["leaves"] == {"facts": ssh_leaves, "assumptions": ["peer reachable"]}
+    assert nodes["sync"]["direct"] == leaves(assumptions=["peer reachable"])
+    assert nodes["sync"]["leaves"] == leaves(ssh_leaves, ["peer reachable"])
 
     full = output(
         example, development, "sync", *ssh_facts,
@@ -84,22 +85,19 @@ def main():
         example, "editor", "--candidate", "sync", *ssh_facts,
     )
     assert candidate_only["satisfied"] == [call("ssh", 22)]
-    assert candidate_only["forward"] == {"facts": [editor], "assumptions": []}
+    assert candidate_only["forward"] == leaves([editor])
     assert output(example, "sync")["satisfied"] == []
 
     candidate_only = output(example, "--candidate", "editor")
     assert candidate_only["roots"] == []
-    assert candidate_only["forward"] == {"facts": [], "assumptions": []}
+    assert candidate_only["forward"] == leaves()
     assert [node["call"] for node in candidate_only["nodes"]] == [call("editor")]
 
     fonts = output(
         example, 'fonts("Iosevka")',
         "--have", 'fonts.monospace = ["Iosevka", "Noto Sans Mono"]',
     )
-    assert fonts["forward"] == {
-        "facts": [fact("set", "fonts.monospace", ["Iosevka", "Noto Sans Mono"])],
-        "assumptions": [],
-    }
+    assert fonts["forward"] == leaves([fact("set", "fonts.monospace", ["Iosevka", "Noto Sans Mono"])])
     assert fonts["satisfied"] == [call("fonts", "Iosevka")]
     assert output(
         example, 'fonts("Iosevka")', "--have", 'fonts.monospace = ["Noto Sans Mono", "Iosevka"]',
@@ -126,17 +124,14 @@ def main():
         calls = [node["call"] for node in report["nodes"]]
         assert calls == [call("a", "tab\t雪", False), call("b", "tab\t雪"), call("b", False), call("unused")]
         assert report["satisfied"] == [call("b", "tab\t雪"), call("b", False), call("unused")]
-        assert report["forward"] == {
-            "facts": [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False), fact("member", "n", -14)],
-            "assumptions": ["tab\t雪"],
-        }
+        assert report["forward"] == leaves(
+            [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False), fact("member", "n", -14)],
+            ["tab\t雪"],
+        )
 
         assert report["conflicts"] == [{"path": "p.q", "values": [r'"tab\u0009雪"', "false"]}]
         assert report["closure"] == calls
-        assert report["interior"] == {
-            "facts": [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False)],
-            "assumptions": [],
-        }
+        assert report["interior"] == leaves([fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False)])
 
         source.write_text(
             'exact(x) <= { p = [x, [], [1, pkgs.a], x] }\n'
@@ -150,7 +145,7 @@ def main():
             source, 'exact("x")', "--candidate", "wants", "--candidate", "nested",
             "--have", 'p = ["x", [], [1, pkgs.a], "x"]', "--have", 'p has "x"',
         )
-        assert report["forward"] == {"facts": [exact], "assumptions": []}
+        assert report["forward"] == leaves([exact])
         assert report["interior"] == report["forward"]
         assert report["satisfied"] == [call("exact", "x"), call("nested"), call("wants")]
         assert report["conflicts"] == []
@@ -162,12 +157,61 @@ def main():
         assert report["conflicts"] == [
             {"path": "p", "values": ['["y",[],[1,pkgs.a],"y"]'], "missing": ["2"]},
         ]
-        assert report["forward"] == {
-            "facts": [fact("set", "p", ["y", [], [1, {"ref": "pkgs.a"}], "y"]), fact("member", "p", 2)],
-            "assumptions": [],
-        }
+        assert report["forward"] == leaves(
+            [fact("set", "p", ["y", [], [1, {"ref": "pkgs.a"}], "y"]), fact("member", "p", 2)],
+        )
+
+        source.write_text(
+            'bluetooth <= { hw.bluetooth = true, unsafe("bluetooth.nix") }\n'
+            'audio <= { bluetooth, unsafe("audio.nix"), unsafe("bluetooth.nix") }\n'
+            'desk <= { audio, bluetooth, assume("bluetooth.nix") }\n',
+            encoding="utf-8",
+        )
+        enabled = fact("set", "hw.bluetooth", True)
+        both = ["audio.nix", "bluetooth.nix"]
+        report = output(source, "desk", "audio")
+        assert report["forward"] == leaves([enabled], ["bluetooth.nix"], both)
+        assert report["conflicts"] == []
+        assert report["satisfied"] == []
+        nodes = {node["call"]["name"]: node for node in report["nodes"]}
+        assert nodes["bluetooth"]["direct"] == leaves([enabled], unsafe=["bluetooth.nix"])
+        assert nodes["audio"]["direct"] == leaves(unsafe=both)
+        assert nodes["audio"]["leaves"] == leaves([enabled], unsafe=both)
+        assert nodes["desk"]["direct"] == leaves(assumptions=["bluetooth.nix"])
+        assert nodes["desk"]["leaves"] == report["forward"]
+
+        def satisfied(*evidence):
+            have = [arg for item in ("hw.bluetooth = true", *evidence) for arg in ("--have", item)]
+            return [c["name"] for c in output(source, "desk", *have)["satisfied"]]
+
+        assert satisfied('assume("bluetooth.nix")') == []
+        assert satisfied('unsafe("bluetooth.nix")') == ["bluetooth"]
+        assert satisfied('unsafe("bluetooth.nix")', 'unsafe("audio.nix")') == ["audio", "bluetooth"]
+        assert satisfied('unsafe("bluetooth.nix")', 'unsafe("audio.nix")', 'assume("bluetooth.nix")') == [
+            "audio", "bluetooth", "desk",
+        ]
+        interior = output(
+            source, "bluetooth", "--have", "hw.bluetooth = true",
+            "--have", 'unsafe("bluetooth.nix")', "--have", 'unsafe("other.nix")',
+        )["interior"]
+        assert interior == leaves([enabled], unsafe=["bluetooth.nix"])
+        rejected(source, ["desk", "--have", 'unsafe("x/bluetooth.nix")'], "unsafe expects a file name")
+        rejected(source, ["desk", "--have", "unsafe(bluetooth)"], "literal string")
 
         for rule, message in (
+            ("unsafe<={}", "unsafe is reserved"),
+            ("b(f)<={unsafe(f)}", "literal string"),
+            ('b<={unsafe(["b.nix"])}', "literal string"),
+            ('b<={unsafe("b.nix", "c.nix")}', "expecting \")\""),
+            ('b<={unsafe("../b.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe("/etc/b.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe("dir/b.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe(".nix")}', "unsafe expects a file name"),
+            ('b<={unsafe(".b.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe("-b.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe("b.txt")}', "unsafe expects a file name"),
+            ('b<={unsafe("b nix.nix")}', "unsafe expects a file name"),
+            ('b<={unsafe("")}', "unsafe expects a file name"),
             ("a<={}", "duplicate rule"),
             ("b(p,p)<={}", "duplicate parameter"),
             ("b<={missing}", "undefined call"),

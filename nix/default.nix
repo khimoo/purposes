@@ -85,6 +85,8 @@ let
       pkgs,
       src,
       roots,
+      # An attribute set or a function from each unsafe file name to its module.
+      unsafe ? null,
     }:
     let
       output = pkgs.runCommand "purposes.json" { } ''
@@ -92,13 +94,33 @@ let
       '';
       report = builtins.fromJSON (builtins.readFile output);
       fact = f: f // { path = lib.splitString "." f.path; };
+      lookup =
+        name:
+        if builtins.isFunction unsafe then
+          unsafe name
+        else if builtins.isAttrs unsafe then
+          unsafe.${name} or null
+        else
+          null;
+      implementations = map lookup report.forward.unsafe;
+      absent =
+        module:
+        module == null
+        || ((builtins.isPath module || builtins.isString module) && !builtins.pathExists module);
+      missing = builtins.filter (name: absent (lookup name)) report.forward.unsafe;
     in
     assert lib.assertMsg (roots != [ ]) "purposes: select at least one root";
     assert lib.assertMsg (report.conflicts == [ ])
       "purposes: conflicts at ${lib.concatMapStringsSep ", " (c: c.path) report.conflicts}";
+    assert lib.assertMsg (missing == [ ])
+      "purposes: no module for ${
+        lib.concatMapStringsSep ", " (name: "unsafe(\"${name}\")") missing
+      }; pass unsafe as an attribute set or a function that maps each file name to an existing module";
     {
-      inherit (report.forward) assumptions;
-      module = moduleFor (map fact report.forward.facts);
+      inherit (report.forward) assumptions unsafe;
+      module = {
+        imports = [ (moduleFor (map fact report.forward.facts)) ] ++ implementations;
+      };
     };
 in
 {
