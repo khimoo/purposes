@@ -2,6 +2,8 @@
 
 `purposes` compiles purpose declarations into a finite relation between concrete calls and their requirements.
 
+The [mathematical specification](spec/semantics.md) defines requirements, conflicts and the Galois connection. Run `nix flake check` to check the compiler against the [shared cases](spec/cases.json) and exercise the Nix backend.
+
 ## Build and run
 
 ```sh

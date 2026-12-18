@@ -8,6 +8,9 @@ category: Configuration
 build-type: Simple
 extra-source-files:
     README.md
+    spec/semantics.md
+    spec/cases.json
+    test/conformance.py
     examples/Library.hs
     examples/purposes.dsl
     test/cli.py

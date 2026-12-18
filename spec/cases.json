@@ -1,0 +1,16 @@
+[
+  {"name":"shared dependency","rules":{"a":["base",{"assume":"online"}],"b":["base",{"assume":"online"}],"base":[{"set":true}]},"roots":["a","b","a"],"expect":{"set":true,"assumptions":["online"]}},
+  {"name":"membership union","rules":{"a":[{"member":2},{"member":1}],"b":[{"member":2}]},"roots":["b","a"],"expect":{"members":[1,2]}},
+  {"name":"exact list absorbs a member","rules":{"a":[{"set":[2,1,2]}],"b":[{"member":1},{"set":[2,1,2]}]},"roots":["a","b"],"expect":{"set":[2,1,2]}},
+  {"name":"same list in reverse root order","rules":{"a":[{"set":[2,1,2]}],"b":[{"member":1}]},"roots":["b","a"],"expect":{"set":[2,1,2]}},
+  {"name":"empty list","rules":{"a":[{"set":[]}]},"roots":["a"],"expect":{"set":[]}},
+  {"name":"nested member","rules":{"a":[{"set":[[1],[]]},{"member":[1]}]},"roots":["a"],"expect":{"set":[[1],[]]}},
+  {"name":"string list","rules":{"a":[{"set":["first","fallback"]},{"member":"fallback"}]},"roots":["a"],"expect":{"set":["first","fallback"]}},
+  {"name":"distinct scalars","rules":{"a":[{"set":false}],"b":[{"set":true}]},"roots":["a","b"],"expect":{"conflict":true}},
+  {"name":"scalar cannot contain","rules":{"a":[{"set":1},{"member":1}]},"roots":["a"],"expect":{"conflict":true}},
+  {"name":"order matters","rules":{"a":[{"set":[1,2]}],"b":[{"set":[2,1]}]},"roots":["a","b"],"expect":{"conflict":true}},
+  {"name":"multiplicity matters","rules":{"a":[{"set":[1,1]},{"set":[1]}]},"roots":["a"],"expect":{"conflict":true}},
+  {"name":"missing member","rules":{"a":[{"set":[1,2]}],"b":[{"member":3}]},"roots":["b","a"],"expect":{"conflict":true}},
+  {"name":"empty excludes all","rules":{"a":[{"set":[]},{"member":0}]},"roots":["a"],"expect":{"conflict":true}},
+  {"name":"no recursive membership","rules":{"a":[{"set":[[1]]},{"member":1}]},"roots":["a"],"expect":{"conflict":true}}
+]

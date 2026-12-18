@@ -18,6 +18,16 @@
         default = self.lib.compiler nixpkgs.legacyPackages.${system};
       });
       checks = systems (system: {
+        conformance =
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+          in
+          pkgs.runCommand "purposes-conformance" { } ''
+            ${pkgs.python3}/bin/python ${./test/conformance.py} ${
+              self.packages.${system}.default
+            }/bin/purposes ${./spec/cases.json}
+            touch "$out"
+          '';
         backend = import ./test/backend.nix {
           inherit (self.lib) compile;
           pkgs = nixpkgs.legacyPackages.${system};
