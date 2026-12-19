@@ -6,6 +6,68 @@ conditions for each choice. The compiler follows those rules and produces a
 NixOS module. When you remove a purpose, it computes the requirements again
 from the remaining choices.
 
+## Try it with your NixOS configuration
+
+If you already have a flake, keep its lock file and modules. Add
+`inputs.purposes.url = "github:khimoo/purposes";` and
+`inputs.purposes.inputs.nixpkgs.follows = "nixpkgs";` to your inputs.
+Include `purposes` in your outputs arguments. Add this entry to the
+`modules` list of your existing `nixosSystem`, using the package set of
+the machine running the compiler. For example, set
+`pkgs = nixpkgs.legacyPackages.x86_64-linux;` in the outputs scope when
+compiling on x86-64 Linux.
+
+```nix
+(purposes.lib.module pkgs {
+  from = ./props;
+  select = [ ];
+})
+```
+
+If you only have `configuration.nix`, enable the Nix CLI and flakes, then
+start in a new directory outside your live configuration.
+
+```sh
+nix flake new -t github:khimoo/purposes ./purposes-trial
+cd purposes-trial
+```
+
+The [template](templates/nixos/flake.nix) supplies a flake and
+[one example](templates/nixos/props/example.dsl). Copy your existing
+`configuration.nix`, hardware file and relative imports into the trial
+directory, preserving their layout. Keep secrets out of the flake because
+Nix copies its sources into the store. Match the template's architecture
+and nixpkgs release to your system. Keep your existing `system.stateVersion`.
+A different nixpkgs revision can change packages even with no purposes selected.
+
+The template calls the configuration `local`. Evaluate it before selecting
+anything. These commands leave the running system untouched.
+
+```sh
+nix eval --raw .#nixosConfigurations.local.config.system.path.drvPath
+nix build --no-link .#purposes
+```
+
+With `select = [ ];`, Purposes contributes no definitions. It skips DSL
+discovery and validation, compiler builds and import from derivation (IFD).
+The second command optionally builds the compiler ahead of time. The first
+build may fetch GHC and its dependencies. A nonempty selection still needs
+IFD to read the compiler's report. Nix reuses the compiler across DSL edits.
+
+Change the selection to `select = [ "example" ];` in the trial flake. The
+example requests GNU Hello. Check the resulting packages and evaluate the
+system with its assertions.
+
+```sh
+nix eval .#nixosConfigurations.local.config.environment.systemPackages \
+  --apply 'ps: builtins.any (p: p.pname or "" == "hello") ps'
+nix eval --raw .#nixosConfigurations.local.config.system.build.toplevel.drvPath
+```
+
+Clear the selection and repeat the first `system.path` evaluation to compare
+with your starting point. In a Git flake, add new DSL and module files to
+the index before evaluating.
+
 ## Two reasons to install Git
 
 Suppose a workstation is used for both development and code review. Save
@@ -27,15 +89,10 @@ In your flake, use the compiler machine's `pkgs` and include the result in
 the target's NixOS modules.
 
 ```nix
-let
-  plan = inputs.purposes.lib.compile {
-    inherit pkgs;
-    props = [ ./props ];
-    purposes = [ "development" "review" ];
-  };
-in {
-  imports = [ plan.module ];
-}
+(inputs.purposes.lib.module pkgs {
+  from = ./props;
+  select = [ "development" "review" ];
+})
 ```
 
 | Selected purposes | Packages requested by these rules |
@@ -205,6 +262,33 @@ loadProject    :: [Source] -> Either ProjectError Project
 
 The `Galois` module also exposes the generic finite relation operations.
 
+## Supply evidence for external assumptions
+
+An external premise belongs to the caller. For example, this rule needs
+a display connected to the machine.
+
+```text
+presentation <= { assume("display"), pkgs.mpv in environment.systemPackages }
+```
+
+After checking the machine independently, supply the fact when selecting
+the purpose.
+
+```nix
+(purposes.lib.module pkgs {
+  from = ./props;
+  select = [ "presentation" ];
+  evidence = [ "display" ];
+})
+```
+
+Evidence defaults to an empty list. If any selected rule, including a
+dependency, lacks evidence, module evaluation stops and names the rule,
+file and location. Evidence acknowledges a premise. It cannot detect
+hardware. Derive evidence from independent facts about the machine.
+Copying the requested assumptions into `evidence` would make every check
+pass. A value supplied here cannot satisfy an `unsafe` requirement.
+
 ## Use a Nix module
 
 Add `inputs.purposes.url = "github:khimoo/purposes";` to your flake. The compiler and Nix backend ship together. This repository defines the DSL, its semantics and the compiler report format.
@@ -245,11 +329,11 @@ in {
 
 `props` lists paths, as for `--props`. A single path also works. Each entry must be a Nix path, not a string. `purposes` lists the calls to select, in DSL syntax.
 
-Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A conflict among the selected calls stops evaluation, and the message names each contributing rule's location. The module resolves package references with the target package set and checks the merged option values through assertions. Inspect `plan.assumptions` separately. The module cannot verify an external assumption.
+Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A conflict among the selected calls stops evaluation, and the message names each contributing rule's location. The module resolves package references with the target package set and checks the merged option values through assertions. If you used `assume` with an earlier release, pass `evidence` to `compile` before importing `plan.module`. The module now rejects missing evidence. You can still inspect `plan.report`, `plan.assumptions` and `plan.missingAssumptions` without importing it. An empty `purposes` or `roots` list returns an empty report and module.
 
 Each unsafe file is the file beside the DSL file that names it. `plan.unsafe` lists the paths of the selected modules, and `plan.module` imports each of them once, from its original path. Relative imports inside a module work as in any other Nix file. Evaluation stops if a selected module does not exist or is not a regular file, such as a symbolic link. In a flake, Git must track the file. `plan.report` holds the compiler report, including the location of every selected rule.
 
-The compiler receives a store copy of each DSL file on its own, named by the file's original path. The report therefore depends on the DSL files only, and the compiler never sees the rest of the directory.
+The compiler receives a store copy of each DSL file and its original path. The path appears in diagnostics. A new flake store path can cause a fresh report even if the DSL text stays the same.
 
 ### Compile a single file
 
@@ -277,4 +361,4 @@ An unsafe module is trusted code with the full power of the module system. The c
 
 `lib.sources props` lists the DSL files of `props` by the rules above. `lib.sourceArguments files` gives the matching `--source` arguments for the CLI, or for your own program built on `readSource`. A report spells each unsafe file from the original path of its DSL file, so `dirOf` of the spelling names the directory of that DSL file and `baseNameOf` names the module.
 
-`Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`, `jsonUnsafe` encodes `forward.unsafe`, and `jsonLocation` encodes a node's `location`. Import the unsafe modules yourself. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.
+`Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`, `jsonUnsafe` encodes `forward.unsafe`, and `jsonLocation` encodes a node's `location`. If you bypass `plan.module`, check `plan.missingAssumptions` and import the unsafe modules yourself. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.

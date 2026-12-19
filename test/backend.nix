@@ -1,6 +1,7 @@
 {
   pkgs,
   compile,
+  module,
   sources,
   sourceArguments,
 }:
@@ -24,7 +25,7 @@ let
   selected = plan [
     "editor"
     "desktop"
-  ] { };
+  ] { evidence = [ "display" ]; };
   evaluate =
     modules:
     (lib.evalModules {
@@ -94,7 +95,7 @@ let
       }
       // extra
     );
-  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { };
+  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { evidence = [ "display" ]; };
   # The same files listed again, in another order, under several entries.
   reordered = project [ ./extra.dsl ./props/net ./props ./props/base.dsl ] [ "mixer" "audio" "extra" ] { };
   built = evaluate [ tree.module ];
@@ -220,7 +221,28 @@ assert fails (project [ ./props ] [ "absent" ] { }).module;
 assert fails (project [ ./missing ] [ "editor" ] { });
 assert fails (project [ (toString ./extra.dsl) ] [ "extra" ] { });
 assert fails (project [ ./props ] [ "audio" ] { unsafe = files; });
-assert fails (project [ ./props ] [ ] { });
+assert
+  let
+    empty = project [ ./missing ] [ ] { pkgs = throw "forced the compiler package set"; };
+  in
+  empty.module.imports == [ ]
+  && empty.report.nodes == [ ]
+  && empty.unsafe == [ ]
+  && empty.assumptions == [ ]
+  && empty.report.forward.facts == [ ];
+assert
+  let
+    args = {
+      from = ./backend.dsl;
+      select = [ "desktop" ];
+    };
+    desktop = module pkgs;
+    unchecked = plan [ "desktop" ] { };
+  in
+  unchecked.missingAssumptions == [ "display" ]
+  && fails unchecked.module
+  && fails (desktop (args // { evidence = [ "other" ]; }))
+  && (evaluate [ (desktop (args // { evidence = [ "display" ]; })) ]).test.fonts == good.test.fonts;
 assert fails (project [ ./links/module ] [ "linked" ] { }).module;
 assert fails (project [ ./links/source ] [ "linked" ] { });
 assert fails (project [ ./links/source/alias.dsl ] [ "linked" ] { });

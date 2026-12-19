@@ -13,6 +13,10 @@
       ];
     in
     {
+      templates.default = {
+        path = ./templates/nixos;
+        description = "Add purposes alongside an existing NixOS configuration";
+      };
       lib = import ./nix { inherit lib; };
       packages = systems (system: {
         default = self.lib.compiler nixpkgs.legacyPackages.${system};
@@ -48,7 +52,12 @@
             touch "$out"
           '';
         backend = import ./test/backend.nix {
-          inherit (self.lib) compile sources sourceArguments;
+          inherit (self.lib)
+            compile
+            module
+            sources
+            sourceArguments
+            ;
           pkgs = nixpkgs.legacyPackages.${system};
         };
       });

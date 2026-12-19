@@ -145,9 +145,27 @@ let
     })
   ]);
 
+  # No roots means no source discovery, compiler build or import from derivation.
+  emptyReport = rec {
+    sources = [ ];
+    roots = [ ];
+    candidates = [ ];
+    nodes = [ ];
+    conflicts = [ ];
+    satisfied = [ ];
+    closure = [ ];
+    forward = {
+      facts = [ ];
+      assumptions = [ ];
+      unsafe = [ ];
+    };
+    interior = forward;
+  };
+
   compile =
     {
       pkgs,
+      evidence ? [ ],
       # DSL files and directories, as for sources.
       props ? null,
       # The calls to select, in DSL syntax.
@@ -164,7 +182,8 @@ let
       output = pkgs.runCommand "purposes.json" { } ''
         ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs (sourceArguments files ++ selected)} > "$out"
       '';
-      report = builtins.fromJSON (builtins.readFile output);
+      report = if selected == [ ] then emptyReport else builtins.fromJSON (builtins.readFile output);
+      missingAssumptions = lib.subtractLists evidence report.forward.assumptions;
       fact = f: f // { path = lib.splitString "." f.path; };
 
       # The report spells an unsafe file as the directory of the DSL file that
@@ -217,22 +236,55 @@ let
     assert lib.assertMsg ((purposes == null) != (roots == null)) "purposes: pass either purposes or roots";
     assert lib.assertMsg (unsafe == null || props == null)
       "purposes: with props, each unsafe file is the one beside the DSL file that names it; unsafe applies only to src";
-    assert lib.assertMsg (selected != [ ]) "purposes: select at least one purpose";
+    assert lib.assertMsg (builtins.isList selected) "purposes: select a list of calls";
+    assert lib.assertMsg (builtins.isList evidence)
+      "purposes: evidence must be a list of assumption values";
+    assert lib.assertMsg (
+      selected == [ ] || files != [ ]
+    ) "purposes: no DSL files found for the selected calls";
     assert lib.assertMsg (report.conflicts == [ ])
       "purposes: conflicting requirements for ${lib.concatMapStringsSep "; " conflictMessage report.conflicts}";
     assert lib.assertMsg (problems == [ ]) "purposes: ${lib.concatStringsSep "; " problems}";
     {
       inherit (report.forward) assumptions;
-      inherit report;
+      inherit report missingAssumptions;
       # What to review: with a resolver its keys, otherwise the module paths.
       unsafe = map (if unsafe == null then beside else baseNameOf) report.forward.unsafe;
-      module = {
-        imports = [ (moduleFor (map fact report.forward.facts)) ] ++ map resolve report.forward.unsafe;
-      };
+      # Adapters can inspect the report before deciding how to discharge its obligations.
+      module =
+        let
+          explain =
+            value:
+            let
+              owners = rulesWhere (node: builtins.elem value node.direct.assumptions);
+            in
+            "${owners} requires assume(${builtins.toJSON value})";
+        in
+        assert lib.assertMsg (missingAssumptions == [ ])
+          "purposes: missing evidence: ${lib.concatMapStringsSep "; " explain missingAssumptions}";
+        {
+          imports =
+            lib.optional (report.forward.facts != [ ]) (moduleFor (map fact report.forward.facts))
+            ++ map resolve report.forward.unsafe;
+        };
     };
+
+  module =
+    pkgs:
+    {
+      from,
+      select,
+      evidence ? [ ],
+    }:
+    (compile {
+      inherit pkgs evidence;
+      props = from;
+      purposes = select;
+    }).module;
 in
 {
   inherit
+    module
     compiler
     compile
     moduleFor
