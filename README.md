@@ -264,6 +264,8 @@ loadProject    :: [Source] -> Either ProjectError Project
 
 `collectSources` applies the rules in [Split rules across files](#split-rules-across-files). `readSource name file` reads `file` as UTF-8 into a `Source` named `name`, for text that lies elsewhere, such as a copy in the Nix store. `readSources` reads each collected path under its own name. `loadProject` parses and validates the sources as one namespace, independent of their order. Read the result with `projectSources`, `projectParsed`, and `projectRules`. Each `ProjectError` shows as one line per location.
 
+`Purposes.Manifest` reads the file that `lib.publicRequirements` produces. `parseManifest` returns its `Requirements` or a `ManifestError`. `unmet required available` lists the required facts that the available requirements do not imply.
+
 The `Galois` module also exposes the generic finite relation operations.
 
 ## Use a Nix module
@@ -333,6 +335,79 @@ With `unsafe`, `plan.unsafe` lists the selected file names. Evaluation stops if 
 A DSL file is data. The compiler parses it and runs nothing in it. A rule can name only a file beside its own DSL file: the name grammar allows no directory, and the loaders follow no symbolic link.
 
 An unsafe module is trusted code with the full power of the module system. The compiler detects no conflicts inside it. The assertions still check each declared fact on the final merged value, so a `lib.mkForce` that changes a declared setting fails them. They do not stop a module that redefines `assertions` or acts outside option values. Review every file in `plan.unsafe`.
+
+### Check a home against the running system
+
+A home that you manage apart from the system can depend on system settings. The system publishes some of its requirements in a file. Before the home activates, a check compares the home's requirements with that file. Each side compiles its own DSL files and selection. They can use different rule names, because the check compares only option paths and values.
+
+The plan has two attributes for this.
+
+- `plan.facts` lists the combined requirements of the selection. Each fact has an `op` of `set` or `member`, a `path` as a list of option segments, and a `value`. `lib.moduleFor` accepts the same form. The facts are those of `plan.report.forward.facts`, without repeats, ordered by the spelling of the calls that declare them.
+- `plan.selected` lists the names of the selected rules and the rules they call, sorted and without arguments. Use it to look up a service. The check does not use it.
+
+In the system configuration, apply the plan and publish the paths that a home may depend on.
+
+```nix
+let
+  plan = inputs.purposes.lib.compile {
+    inherit pkgs;
+    props = [ ./props ];
+    purposes = [ "foreign_binaries" ];
+  };
+in {
+  imports = [ plan.module ];
+  environment.etc."purposes/requirements.json".text = builtins.toJSON (
+    inputs.purposes.lib.publicRequirements {
+      inherit (plan) facts;
+      paths = [ "programs.nix-ld.enable" ];
+    }
+  );
+}
+```
+
+In the home configuration, select the facts that the system must supply and run the check before the activation script crosses Home Manager's write boundary. The check is a program that takes the path of the published file.
+
+```nix
+let
+  check = inputs.purposes.lib.requirementsCheck {
+    inherit pkgs;
+    facts = [
+      {
+        op = "set";
+        path = [ "programs" "nix-ld" "enable" ];
+        value = true;
+      }
+    ];
+  };
+in {
+  home.activation.systemRequirements = lib.hm.dag.entryBefore [ "writeBoundary" ] ''
+    ${check} /run/current-system/etc/purposes/requirements.json
+  '';
+}
+```
+
+In practice, take `facts` from the home's own plan instead of writing them by hand. If your DSL marks system settings with a prefix such as `nixos.`, filter `plan.facts` by that prefix. Purposes gives prefixes no meaning. The published paths and the required paths must spell them the same way, and `lib.moduleFor` needs the paths without them.
+
+Some versions of `home-manager switch` update the profile before they run the activation script. To catch a mismatch before the profile changes, build the check and pass it the file first.
+
+```sh
+check=$(nix build --no-link --print-out-paths .#requirements-check)
+"$check" /run/current-system/etc/purposes/requirements.json
+```
+
+This assumes that your flake exposes the result of `requirementsCheck` as the package `requirements-check`.
+
+The check succeeds only if the published requirements imply every required fact. A published list `[1, 2]` implies that `1` is a member. Two published members do not imply a list. `true` and `1` differ, and so do lists in another order. The check fails if the file is missing, malformed, contradictory or of an unknown version. It also fails on any fact it does not understand. Its messages name option paths but no values. With `facts = [ ]` the check succeeds without reading the file or building the checker.
+
+**What gets published.** `paths` defaults to the empty list, and each entry must match a whole path. `"services"` does not publish `services.openssh.enable`. A listed path that no selected call requires adds nothing, so check the spelling. The file lies in the Nix store, where every local user can read it. Do not list a path whose value is private.
+
+**What you trust.** The file states what the system's purposes required when it was built. Pass `publicRequirements` only facts that the same configuration also applies through `plan.module` or `lib.moduleFor`, because those add the assertions on the final values. The check does not probe the system. It cannot notice a stopped service, a setting changed by hand, or an unsafe module that removes the assertions.
+
+**What it cannot see.**
+
+- Only requirements of selected purposes count. An option that is on by default, or that another module sets, is missing from the file. Select a purpose that requires it.
+- Values can be booleans, integers, strings and lists of these. Publishing or requiring a package reference, an attribute set or a string with a store path stops evaluation. `unsafe` modules are not facts, so the check never covers what they set. State the settings that a home depends on as facts beside the `unsafe` clause.
+- The result holds when the check runs. `/run/current-system` is the active system generation, so activate the system before the home. The check does not run again when you later switch or roll back the system.
 
 ### Build a custom planner
 

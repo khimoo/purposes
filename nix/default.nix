@@ -1,11 +1,13 @@
 { lib }:
 let
-  compiler =
-    pkgs:
-    pkgs.runCommand "purposes" { nativeBuildInputs = [ pkgs.ghc ]; } ''
+  program =
+    name: main: pkgs:
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.ghc ]; } ''
       mkdir -p "$out/bin"
-      ghc --make -Wall -Werror -i${../src} -outputdir build ${../app/Main.hs} -o "$out/bin/purposes"
+      ghc --make -Wall -Werror -i${../src} -outputdir build ${main} -o "$out/bin/${name}"
     '';
+  compiler = program "purposes" ../app/Main.hs;
+  checker = program "purposes-check" ../app/Check.hs;
 
   # A package reference stays symbolic until the target module supplies pkgs.
   resolve =
@@ -19,33 +21,11 @@ let
     else
       throw "purposes: invalid package reference";
 
-  # Nix concatenates repeated list definitions. Emit one definition per path,
-  # including when several independently compiled selections share that path.
-  definition =
-    pkgs: facts:
-    let
-      inherit (builtins.head facts) path;
-      values = op: lib.unique (map (f: f.value) (builtins.filter (f: f.op == op) facts));
-      exact = values "set";
-      members = values "member";
-      first = builtins.head exact;
-      compatible =
-        members == [ ] || (builtins.isList first && builtins.all (x: builtins.elem x first) members);
-      value =
-        if exact == [ ] then
-          members
-        else if builtins.length exact == 1 && compatible then
-          first
-        else
-          throw "purposes: conflicting requirements for ${lib.showOption path}";
-    in
-    lib.setAttrByPath path (resolve pkgs value);
-
-  moduleFor =
+  # The facts by path, so that each group concerns one option.
+  grouped =
     facts:
-    { config, pkgs, ... }:
-    let
-      groups = lib.groupBy (
+    builtins.attrValues (
+      lib.groupBy (
         f:
         assert lib.assertMsg (
           builtins.elem f.op [
@@ -55,7 +35,116 @@ let
           && f.path != [ ]
         ) "purposes: invalid fact";
         builtins.toJSON f.path
-      ) facts;
+      ) facts
+    );
+
+  # The combined requirement of one path: its exact value, or its members.
+  combined =
+    facts:
+    let
+      inherit (builtins.head facts) path;
+      values = op: lib.unique (map (f: f.value) (builtins.filter (f: f.op == op) facts));
+      exact = values "set";
+      members = values "member";
+      first = builtins.head exact;
+      compatible =
+        members == [ ] || (builtins.isList first && builtins.all (x: builtins.elem x first) members);
+    in
+    if exact == [ ] then
+      map (value: {
+        op = "member";
+        inherit path value;
+      }) members
+    else if builtins.length exact == 1 && compatible then
+      [
+        {
+          op = "set";
+          inherit path;
+          value = first;
+        }
+      ]
+    else
+      throw "purposes: conflicting requirements for ${lib.showOption path}";
+
+  # Nix concatenates repeated list definitions. Emit one definition per path,
+  # including when several independently compiled selections share that path.
+  definition =
+    pkgs: facts:
+    let
+      requirements = combined facts;
+      first = builtins.head requirements;
+      value = if first.op == "set" then first.value else map (f: f.value) requirements;
+    in
+    lib.setAttrByPath first.path (resolve pkgs value);
+
+  # The JSON form of facts that Purposes.Manifest reads. Package references and
+  # strings that carry store paths have no meaning outside their package set.
+  manifest =
+    facts:
+    let
+      portable =
+        value:
+        builtins.isBool value
+        || builtins.isInt value
+        || (builtins.isString value && !builtins.hasContext value)
+        || (builtins.isList value && builtins.all portable value);
+      dotted =
+        path:
+        assert lib.assertMsg (builtins.all (
+          name: builtins.isString name && name != "" && !lib.hasInfix "." name
+        ) path) "purposes: ${lib.showOption path} has no dotted spelling";
+        lib.concatStringsSep "." path;
+    in
+    {
+      version = 1;
+      facts = map (
+        f:
+        assert lib.assertMsg (portable f.value)
+          "purposes: ${lib.showOption f.path}: a requirement shared between configurations holds only booleans, integers, strings and lists of these";
+        {
+          inherit (f) op value;
+          path = dotted f.path;
+        }
+      ) (lib.concatMap combined (grouped facts));
+    };
+
+  # The facts at the listed dotted paths, ready for builtins.toJSON.
+  publicRequirements =
+    {
+      facts,
+      paths ? [ ],
+    }:
+    assert lib.assertMsg (
+      builtins.isList paths && builtins.all builtins.isString paths
+    ) "purposes: paths must list dotted option paths";
+    manifest (builtins.filter (f: builtins.elem (lib.concatStringsSep "." f.path) paths) facts);
+
+  # A program that takes the path of a manifest and succeeds when the manifest
+  # covers facts. Without facts it reads nothing and builds no checker.
+  requirementsCheck =
+    { pkgs, facts }:
+    if facts == [ ] then
+      pkgs.writeShellScript "purposes-requirements-check" "exit 0"
+    else
+      let
+        required = pkgs.writeText "purposes-required.json" (builtins.toJSON (manifest facts));
+        check = "${checker pkgs}/bin/purposes-check ${required}";
+      in
+      pkgs.writeTextFile {
+        name = "purposes-requirements-check";
+        executable = true;
+        text = ''
+          #!${pkgs.runtimeShell}
+          exec ${check} "$@"
+        '';
+        # Requirements cover themselves, so this fails only if they are invalid.
+        checkPhase = "${check} ${required}";
+      };
+
+  moduleFor =
+    facts:
+    { config, pkgs, ... }:
+    let
       check =
         f:
         let
@@ -73,7 +162,7 @@ let
     in
     {
       config = lib.mkMerge (
-        (map (definition pkgs) (builtins.attrValues groups))
+        (map (definition pkgs) (grouped facts))
         ++ [
           { assertions = map check facts; }
         ]
@@ -183,6 +272,25 @@ let
       report = if selected == [ ] then emptyReport else builtins.fromJSON (builtins.readFile output);
       fact = f: f // { path = lib.splitString "." f.path; };
 
+      # A call as the DSL spells it.
+      spelled =
+        call:
+        let
+          literal =
+            value:
+            if builtins.isList value then
+              "[${lib.concatMapStringsSep ", " literal value}]"
+            else if builtins.isAttrs value then
+              value.ref
+            else
+              builtins.toJSON value;
+        in
+        if call.args == [ ] then
+          call.name
+        else
+          "${call.name}(${lib.concatMapStringsSep ", " literal call.args})";
+      nodes = lib.sort (a: b: spelled a.call < spelled b.call) report.nodes;
+
       # The report spells an unsafe file as the directory of the DSL file that
       # names it, a slash and the name.
       directories = lib.listToAttrs (
@@ -242,6 +350,15 @@ let
     assert lib.assertMsg (problems == [ ]) "purposes: ${lib.concatStringsSep "; " problems}";
     {
       inherit report;
+      # The facts of report.forward, in the order of the spelled calls that
+      # declare them and then of each call's report.
+      facts = map fact (
+        builtins.filter (f: builtins.elem f report.forward.facts) (
+          lib.unique (lib.concatMap (node: node.direct.facts) nodes)
+        )
+      );
+      # The names of the selected rules and the rules they call.
+      selected = lib.unique (lib.sort lib.lessThan (map (node: node.call.name) report.nodes));
       # What to review: with a resolver its keys, otherwise the module paths.
       unsafe = map (if unsafe == null then beside else baseNameOf) report.forward.unsafe;
       module = {
@@ -269,6 +386,8 @@ in
     compiler
     compile
     moduleFor
+    publicRequirements
+    requirementsCheck
     sources
     sourceArguments
     ;

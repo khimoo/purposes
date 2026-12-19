@@ -68,6 +68,29 @@ supported by satisfied calls. Both operations are monotone and idempotent.
 Unsafe files participate in the order. A call that needs an unsafe file is in
 G(R) only if R contains that file's location.
 
+## Requirements across configurations
+
+Two configurations can be compiled from different programs, with separate
+rule names. They share only option paths and values. Let R be the requirements
+that the first places on the second. Let A be requirements that the second
+publishes. The check accepts iff R ≤ A.
+
+Let P be the second configuration's selection. It publishes A ≤ F(P),
+restricted to paths that its author lists. If R ≤ A, then R ≤ F(P), so the
+backend checks on the final values of the second configuration cover R.
+The converse fails. A setting outside A, such as a default, gives no evidence,
+and the check rejects it.
+
+R and A contain only E and M, over booleans, integers, strings and lists of
+these. Package references have no meaning outside their package set. U
+is never published, required or checked here. An implementation rejects an R or A
+that conflicts, since a conflict has no model. It also rejects a published
+form that it cannot interpret completely. R = ⊥ needs no A.
+
+A published manifest is a JSON object with exactly the keys `version`, which is the
+integer 1, and `facts`, a list. Each fact has exactly the keys `op`, which is
+`set` or `member`, `path`, a dotted option path, and `value`.
+
 ## Premises outside the language
 
 Every clause is a call, an exact assignment, a membership or an unsafe file.

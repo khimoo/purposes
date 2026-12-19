@@ -10,6 +10,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Galois
 import Purposes
+import Purposes.Manifest (Unmet(..), unmet)
 import Purposes.Project
 
 main :: IO ()
@@ -264,6 +265,8 @@ unsafeFiles = do
   equal "a caller inherits unsafe files" both (requirementUnsafe (nodeLeaves deskNode))
 
   equal "unsafe files need explicit evidence" Set.empty (satisfied [])
+  equal "a published setting cannot cover a missing module" [Unpublished (Unsafe audioFile)]
+    (unmet forward (have [enable, Unsafe bluetoothFile]))
   equal "explicit evidence satisfies every call" (Set.fromList [bluetooth, audio, desk])
     (satisfied [Unsafe bluetoothFile, Unsafe audioFile])
   equal "interior keeps the supported unsafe files" (have [enable, Unsafe bluetoothFile])
