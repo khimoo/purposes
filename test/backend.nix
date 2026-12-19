@@ -25,7 +25,7 @@ let
   selected = plan [
     "editor"
     "desktop"
-  ] { evidence = [ "display" ]; };
+  ] { };
   evaluate =
     modules:
     (lib.evalModules {
@@ -95,7 +95,7 @@ let
       }
       // extra
     );
-  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { evidence = [ "display" ]; };
+  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { };
   # The same files listed again, in another order, under several entries.
   reordered = project [ ./extra.dsl ./props/net ./props ./props/base.dsl ] [ "mixer" "audio" "extra" ] { };
   built = evaluate [ tree.module ];
@@ -106,7 +106,6 @@ let
     builtins.getContext (lib.concatStrings (sourceArguments propsFiles))
   );
 in
-assert selected.assumptions == [ "display" ];
 assert selected.unsafe == [ ];
 assert
   good.test.fonts == [
@@ -132,7 +131,6 @@ assert
     "audio.nix"
     "bluetooth.nix"
   ];
-assert mapped.assumptions == [ ];
 assert
   lib.sort lib.lessThan wired.test.log == [
     "audio"
@@ -188,7 +186,6 @@ assert
     ./props/audio/shared.nix
     ./props/net/shared.nix
   ];
-assert tree.assumptions == [ "display" ];
 assert
   sorted built.test.log == [
     "audio"
@@ -228,21 +225,14 @@ assert
   empty.module.imports == [ ]
   && empty.report.nodes == [ ]
   && empty.unsafe == [ ]
-  && empty.assumptions == [ ]
   && empty.report.forward.facts == [ ];
 assert
-  let
-    args = {
+  (evaluate [
+    (module pkgs {
       from = ./backend.dsl;
       select = [ "desktop" ];
-    };
-    desktop = module pkgs;
-    unchecked = plan [ "desktop" ] { };
-  in
-  unchecked.missingAssumptions == [ "display" ]
-  && fails unchecked.module
-  && fails (desktop (args // { evidence = [ "other" ]; }))
-  && (evaluate [ (desktop (args // { evidence = [ "display" ]; })) ]).test.fonts == good.test.fonts;
+    })
+  ]).test.fonts == good.test.fonts;
 assert fails (project [ ./links/module ] [ "linked" ] { }).module;
 assert fails (project [ ./links/source ] [ "linked" ] { });
 assert fails (project [ ./links/source/alias.dsl ] [ "linked" ] { });

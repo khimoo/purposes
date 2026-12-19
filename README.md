@@ -124,7 +124,7 @@ Write `R ≤ T` when `T` covers every demand in `R`, or equivalently
 candidates. Within that set, the compiler can answer both questions.
 
 - **What do the selected calls require?** `F(S) = ⨆ { r(c) | c ∈ S }` combines the demands of the calls in `S`.
-- **Which calls does the evidence cover?** `G(T) = { c | r(c) ≤ T }` finds every call whose demands are covered by `T`.
+- **Which calls do given requirements cover?** `G(T) = { c | r(c) ≤ T }` finds every call whose demands are covered by `T`.
 
 Together they form a **Galois connection**.
 
@@ -145,8 +145,9 @@ purposes --props props development review --candidate editing
 Neither root calls `editing`. Yet the report's `closure`, which computes
 `G(F(S))`, includes it because development already requests Neovim. Adding
 `editing` to the selection would change no requirement. With only `review`
-selected, that implication disappears. The separate `satisfied` field uses
-evidence you supply with `--have`. The compiler never probes the running host.
+selected, that implication disappears. The separate `satisfied` field
+lists the calls covered by what you supply with `--have`. The compiler never
+probes the running host.
 
 ## Who checks what
 
@@ -162,11 +163,14 @@ A change to the rule itself also changes the assertion. Review the rule
 diff to catch a requirement removed by mistake. Options outside the plan
 can change through NixOS defaults, other modules or the effects of enabling
 a service. Pinning inputs helps reproduce a configuration. Whether a service
-works on a particular network still needs separate evidence.
+works on a particular network still needs its own test.
 
-Use `assume` for a premise the caller must establish and `unsafe` for a
-handwritten module you trust. The compiler tracks both obligations. It
-cannot establish a premise or prove what a module or shell script does.
+Use `unsafe` for a handwritten module you trust. The compiler tracks which
+calls need it and cannot prove what the module or a shell script does.
+
+The language has no clause for a premise about the world, such as a connected
+display. Selecting a purpose is your statement that the machine can serve it.
+Neither the compiler nor the NixOS module checks that statement.
 
 The same separation works across users. For example,
 [flake_public](https://github.com/khimoo/flake_public/blob/7e2e72970b1a167af53bb0cc424b368d1012247f/lib/configurations.nix)
@@ -190,13 +194,13 @@ cabal exec -- runghc -package=purposes examples/Library.hs
 
 The CLI reads its sources from repeatable `--props PATH` options. `PATH` is a DSL file or a directory, as described in [Split rules across files](#split-rules-across-files). `--source NAME FILE` reads `FILE` as the source named `NAME`, so the report and its unsafe files use `NAME` as the path. Without `--props` or `--source`, the first argument is the `PATH`.
 
-The other arguments are repeatable roots, `--candidate CALL`, and `--have FACT`. Supply at least one root or candidate. The CLI writes a JSON report with the sources, the forward requirements, satisfied calls, closure, interior, assignment conflicts, and grounded nodes. Each node reports the location of its rule as `file`, `line` and `column`, its direct calls, its direct requirements, and its transitive requirements. Assumptions and unsafe files have separate lists alongside facts.
+The other arguments are repeatable roots, `--candidate CALL`, and `--have FACT`. Supply at least one root or candidate. The CLI writes a JSON report with the sources, the forward requirements, satisfied calls, closure, interior, assignment conflicts, and grounded nodes. Each node reports the location of its rule as `file`, `line` and `column`, its direct calls, its direct requirements, and its transitive requirements. Each set of requirements is an object with two lists, `facts` and `unsafe`.
 
 ## Declare purposes
 
-Use `name(parameters) <= { clauses }` to define a rule. You can omit empty parentheses. Separate clauses with commas and use whitespace between tokens. A clause can call another rule, assign a value with `path = value`, require a member with `path has value` or `value in path`, assert `assume(value)`, or name a manual module with `unsafe("file.nix")`. Values include strings, integers with an optional minus sign, booleans, symbolic `pkgs.*` references, finite lists, and rule parameters. Write a list as `[value, ...]`. A list can hold any value, including parameters, `[]`, and other lists, as in `fonts.monospace = [font, "Noto Sans Mono"]`. Lists have no operations. See [purposes.dsl](examples/purposes.dsl) for a complete example.
+Use `name(parameters) <= { clauses }` to define a rule. You can omit empty parentheses. Separate clauses with commas and use whitespace between tokens. A clause can call another rule, assign a value with `path = value`, require a member with `path has value` or `value in path`, or name a manual module with `unsafe("file.nix")`. Values include strings, integers with an optional minus sign, booleans, symbolic `pkgs.*` references, finite lists, and rule parameters. Write a list as `[value, ...]`. A list can hold any value, including parameters, `[]`, and other lists, as in `fonts.monospace = [font, "Noto Sans Mono"]`. Lists have no operations. See [purposes.dsl](examples/purposes.dsl) for a complete example.
 
-`path = [a, b]` requires exactly that list: order and multiplicity matter. Membership requirements accumulate in a set and look only at top-level elements. An exact list satisfies a membership of each element it contains, so `p = [1, 2]` satisfies `p has 2`, and reports omit a membership that the list at the same path already contains. Assignments to the same path form a conflict when they require distinct values. An assignment also conflicts with a membership whose value it does not contain, including a scalar assignment. In the JSON report such a conflict lists those values under `missing`. To satisfy a purpose that requires an assumption or an unsafe file, supply it explicitly in `--have` or in the typed query's requirements.
+`path = [a, b]` requires exactly that list: order and multiplicity matter. Membership requirements accumulate in a set and look only at top-level elements. An exact list satisfies a membership of each element it contains, so `p = [1, 2]` satisfies `p has 2`, and reports omit a membership that the list at the same path already contains. Assignments to the same path form a conflict when they require distinct values. An assignment also conflicts with a membership whose value it does not contain, including a scalar assignment. In the JSON report such a conflict lists those values under `missing`. To satisfy a purpose that requires an unsafe file, supply the file explicitly in `--have` or in the typed query's requirements.
 
 ## Split rules across files
 
@@ -225,7 +229,7 @@ The report spells each unsafe file as the directory of its DSL file, a slash, an
 
 Files with the same name in two directories are two files. A file that several rules or several DSL files in one directory name appears once. Unsafe files never conflict.
 
-To supply an unsafe file as evidence, name it as the report spells it, for example `--have 'unsafe("props/net/bluetooth.nix")'`. An unsafe file and an assumption with the same text are distinct: `--have 'assume("bluetooth.nix")'` does not satisfy `unsafe("bluetooth.nix")`, and the reverse also fails.
+To supply an unsafe file in a reverse query, name it as the report spells it, for example `--have 'unsafe("props/net/bluetooth.nix")'`. This affects only `satisfied` and `interior`. It does not check the file.
 
 ## Use the library
 
@@ -239,7 +243,7 @@ relation    :: Grounded -> Connection Purposes Requirements
 
 `parseSource` parses the text of the source at a path. Its rules carry locations in that source, and its unsafe files lie in the directory of that path. Combine the results of several sources with `(<>)` before `validate`. `ruleLocations` lists every definition with its `Location`, in declaration order. `ruleLocation` finds the location of a validated rule. `renderLocation` formats a location as `file:line:column`. `ruleNames` lists the rules a parsed source declares, in declaration order.
 
-Use `parseName` and `parsePath` to construct names and paths. Build ground calls with `Call` and values such as `Number` or `Package`. Use `requirement` to build requirements from `Assign`, `Member`, `Assume`, or `Unsafe`. `Unsafe` takes an `UnsafeFile` from `parseUnsafeFile "props/net/bluetooth.nix"`, which accepts the spelling of a report. `unsafeFileText` returns that spelling, `unsafeFileDirectory` the directory, and `unsafeFileName` the name. Combine requirements with `(<>)` and use `mempty` for an empty set. `parseCall` and `parseFact` accept ground DSL expressions. [Library.hs](examples/Library.hs) runs the pipeline with a typed query.
+Use `parseName` and `parsePath` to construct names and paths. Build ground calls with `Call` and values such as `Number` or `Package`. Use `requirement` to build requirements from `Assign`, `Member`, or `Unsafe`. `Unsafe` takes an `UnsafeFile` from `parseUnsafeFile "props/net/bluetooth.nix"`, which accepts the spelling of a report. `unsafeFileText` returns that spelling, `unsafeFileDirectory` the directory, and `unsafeFileName` the name. Combine requirements with `(<>)` and use `mempty` for an empty set. `parseCall` and `parseFact` accept ground DSL expressions. [Library.hs](examples/Library.hs) runs the pipeline with a typed query.
 
 Instantiating a query checks each root and candidate, then expands their dependencies. `groundedNodes` provides the resulting graph.
 
@@ -247,7 +251,7 @@ Instantiating a query checks each root and candidate, then expands their depende
 - `upper connection (queryHave query)` finds calls whose requirements are all present.
 - `closure` finds all calls satisfied by a selection's requirements. `interior` collects the requirements of all calls satisfied by a given set of requirements.
 
-Use `selectPurposes` to check a custom set of calls against the grounded graph. `lower` raises `PurposeOutsideUniverse` if the selection contains a call outside that relation's graph. Use `purposeCalls`, `requirementFacts`, `requirementAssumptions`, `requirementUnsafe`, and `conflicts` to read results. Apply `requirementUnsafe` to `nodeFacts` for the files a call names directly and to `nodeLeaves` for the files it needs transitively. `conflictDetails` also gives each conflict's missing members.
+Use `selectPurposes` to check a custom set of calls against the grounded graph. `lower` raises `PurposeOutsideUniverse` if the selection contains a call outside that relation's graph. Use `purposeCalls`, `requirementFacts`, `requirementUnsafe`, and `conflicts` to read results. Apply `requirementUnsafe` to `nodeFacts` for the files a call names directly and to `nodeLeaves` for the files it needs transitively. `conflictDetails` also gives each conflict's missing members.
 
 The `Purposes.Project` module loads many sources into one namespace.
 
@@ -261,33 +265,6 @@ loadProject    :: [Source] -> Either ProjectError Project
 `collectSources` applies the rules in [Split rules across files](#split-rules-across-files). `readSource name file` reads `file` as UTF-8 into a `Source` named `name`, for text that lies elsewhere, such as a copy in the Nix store. `readSources` reads each collected path under its own name. `loadProject` parses and validates the sources as one namespace, independent of their order. Read the result with `projectSources`, `projectParsed`, and `projectRules`. Each `ProjectError` shows as one line per location.
 
 The `Galois` module also exposes the generic finite relation operations.
-
-## Supply evidence for external assumptions
-
-An external premise belongs to the caller. For example, this rule needs
-a display connected to the machine.
-
-```text
-presentation <= { assume("display"), pkgs.mpv in environment.systemPackages }
-```
-
-After checking the machine independently, supply the fact when selecting
-the purpose.
-
-```nix
-(purposes.lib.module pkgs {
-  from = ./props;
-  select = [ "presentation" ];
-  evidence = [ "display" ];
-})
-```
-
-Evidence defaults to an empty list. If any selected rule, including a
-dependency, lacks evidence, module evaluation stops and names the rule,
-file and location. Evidence acknowledges a premise. It cannot detect
-hardware. Derive evidence from independent facts about the machine.
-Copying the requested assumptions into `evidence` would make every check
-pass. A value supplied here cannot satisfy an `unsafe` requirement.
 
 ## Use a Nix module
 
@@ -329,7 +306,7 @@ in {
 
 `props` lists paths, as for `--props`. A single path also works. Each entry must be a Nix path, not a string. `purposes` lists the calls to select, in DSL syntax.
 
-Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A conflict among the selected calls stops evaluation, and the message names each contributing rule's location. The module resolves package references with the target package set and checks the merged option values through assertions. If you used `assume` with an earlier release, pass `evidence` to `compile` before importing `plan.module`. The module now rejects missing evidence. You can still inspect `plan.report`, `plan.assumptions` and `plan.missingAssumptions` without importing it. An empty `purposes` or `roots` list returns an empty report and module.
+Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A conflict among the selected calls stops evaluation, and the message names each contributing rule's location. The module resolves package references with the target package set and checks the merged option values through assertions. An empty `purposes` or `roots` list returns an empty report and module.
 
 Each unsafe file is the file beside the DSL file that names it. `plan.unsafe` lists the paths of the selected modules, and `plan.module` imports each of them once, from its original path. Relative imports inside a module work as in any other Nix file. Evaluation stops if a selected module does not exist or is not a regular file, such as a symbolic link. In a flake, Git must track the file. `plan.report` holds the compiler report, including the location of every selected rule.
 
@@ -361,4 +338,41 @@ An unsafe module is trusted code with the full power of the module system. The c
 
 `lib.sources props` lists the DSL files of `props` by the rules above. `lib.sourceArguments files` gives the matching `--source` arguments for the CLI, or for your own program built on `readSource`. A report spells each unsafe file from the original path of its DSL file, so `dirOf` of the spelling names the directory of that DSL file and `baseNameOf` names the module.
 
-`Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`, `jsonUnsafe` encodes `forward.unsafe`, and `jsonLocation` encodes a node's `location`. If you bypass `plan.module`, check `plan.missingAssumptions` and import the unsafe modules yourself. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.
+`Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`, `jsonUnsafe` encodes `forward.unsafe`, and `jsonLocation` encodes a node's `location`. If you bypass `plan.module`, import the unsafe modules yourself. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.
+
+## Migrate from `assume` and `evidence`
+
+Earlier versions had an `assume(value)` clause and an `evidence` argument that acknowledged it. Both are gone, with no deprecation period. The check only compared the assumed values with a list that the caller supplied, so it could not show that a premise held.
+
+| Removed | What happens now |
+| --- | --- |
+| `assume(value)` in a rule | `undefined call assume`, with the rule's location |
+| `--have 'assume(value)'` | Parse error |
+| `evidence` passed to `lib.module` or `lib.compile` | Nix reports an unexpected argument |
+| `plan.assumptions`, `plan.missingAssumptions` | Missing attribute |
+| `assumptions` in the JSON report | Absent from `forward`, `interior`, and each node's `direct` and `leaves` |
+| `Assume`, `requirementAssumptions` in the Haskell library | Compile error |
+
+Remove `assume` from every DSL file you load. Every source must validate, so a clause in a rule that nobody selects also stops a nonempty selection. For each clause, choose where the premise belongs.
+
+1. **You know whether the machine meets it.** Delete the clause. Select the purpose only where the premise holds, and record the reason in a Nix comment beside the selection.
+2. **The configuration should make it true.** Replace the clause with a setting such as `services.pipewire.enable = true`. This requests the setting. `assume` never did.
+3. **It depends on another option, and the build should fail without it.** Replace the clause with `unsafe("needs-graphics.nix")` and write the check in that module.
+
+```nix
+{ config, ... }:
+{
+  assertions = [
+    {
+      assertion = config.hardware.graphics.enable;
+      message = "presentation needs hardware.graphics.enable";
+    }
+  ];
+}
+```
+
+Then remove `evidence` from your Nix calls and every use of the removed attributes.
+
+Deleting a clause removes a safeguard: a purpose whose premise fails now evaluates and builds without a message. It also weakens the rule, so `satisfied` and `closure` can include calls that they left out before. The requested settings, conflict detection, unsafe modules and option assertions stay the same.
+
+`assume` is now an ordinary rule name. Do not define a rule such as `assume(x) <= {}` to silence the error, because it accepts every premise.

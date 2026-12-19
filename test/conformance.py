@@ -14,7 +14,6 @@ def clause(term):
     return {
         "set": f"p = {literal}",
         "member": f"p has {literal}",
-        "assume": f"assume({literal})",
     }[op]
 
 
@@ -41,7 +40,6 @@ def check(case, compiler, src):
         expected = [{"op": "member", "path": "p", "value": x} for x in want["members"]]
 
     assert canonical(facts) == canonical(expected), case["name"]
-    assert sorted(report["forward"]["assumptions"]) == sorted(want.get("assumptions", [])), case["name"]
 
 
 if __name__ == "__main__":

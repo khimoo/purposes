@@ -32,12 +32,10 @@ invalidStages = do
   pa <- right (parseName "a")
   pb <- right (parseName "b")
   px <- right (parseName "x")
-  assume <- right (parseName "assume")
   true <- right (parseName "true")
   forM_
     [ ("a <= {} a <= {}", DuplicateRule pa)
     , ("a(x,x) <= {}", DuplicateParameter pa px)
-    , ("assume <= {}", ReservedRule assume)
     , ("a(true) <= {}", ReservedParameter pa true)
     , ("a <= {p = x}", InvalidRule pa (UnboundParameter px))
     , ("a <= {b}", InvalidRule pa (UndefinedCall pb))
@@ -75,7 +73,7 @@ groundingAndRelation = do
   neovim <- right (parsePath "pkgs.neovim")
   let sshFacts = [Assign enabledPath (Boolean True), Member portsPath (Number 22)]
       haveSsh = foldMap requirement sshFacts
-      peer = Text "peer reachable"
+      syncPort = Member portsPath (Number 23)
       expectedFacts = Assign fontPath (Text "Iosevka") : Member packages (Package neovim) : sshFacts
   grounded <- right (instantiate validated (Query [bundle] [sync, empty] haveSsh))
   let connection = relation grounded
@@ -83,25 +81,24 @@ groundingAndRelation = do
       forward = Galois.lower connection roots
       nodes = groundedNodes grounded
   equal "forward requirements" (Set.fromList expectedFacts) (Set.fromList (requirementFacts forward))
-  equal "candidate assumptions are absent from roots" Set.empty (requirementAssumptions forward)
   equal "satisfied calls" (Set.fromList [empty, ssh]) (purposeCalls (Galois.upper connection haveSsh))
   equal "closure" (Set.fromList [bundle, editor, terminal, ssh, empty])
     (purposeCalls (Galois.closure connection roots))
   equal "interior" haveSsh
-    (Galois.interior connection (haveSsh <> requirement (Assume (Text "unrelated"))))
-  equal "explicit assumption adds sync" (Set.fromList [empty, ssh, sync])
-    (purposeCalls (Galois.upper connection (haveSsh <> requirement (Assume peer))))
+    (Galois.interior connection (haveSsh <> requirement (Member portsPath (Number 80))))
+  equal "additional port enables sync" (Set.fromList [empty, ssh, sync])
+    (purposeCalls (Galois.upper connection (haveSsh <> requirement syncPort)))
 
   bundleNode <- maybe (fail "missing root node") pure (Map.lookup bundle nodes)
   equal "direct calls are ordered and deduplicated" [editor, terminal, ssh] (nodeCalls bundleNode)
   equal "bundle has no direct facts" mempty (nodeFacts bundleNode)
   syncNode <- maybe (fail "missing candidate node") pure (Map.lookup sync nodes)
   equal "sync direct calls" [ssh] (nodeCalls syncNode)
-  equal "sync direct assumption" (Set.singleton peer) (requirementAssumptions (nodeFacts syncNode))
-  equal "sync transitive facts" sshFacts (requirementFacts (nodeLeaves syncNode))
+  equal "sync direct requirement" (requirement syncPort) (nodeFacts syncNode)
+  equal "sync transitive facts" (sshFacts ++ [syncPort]) (requirementFacts (nodeLeaves syncNode))
   selected <- right (selectPurposes grounded [sync])
-  equal "selected purpose includes its assumption" (Set.singleton peer)
-    (requirementAssumptions (Galois.lower connection selected))
+  equal "selected purpose includes its own port" (haveSsh <> requirement syncPort)
+    (Galois.lower connection selected)
 
   missing <- right (parseCall "missing")
   expectError "unknown selection" (PurposeOutsideUniverse missing) (selectPurposes grounded [missing])
@@ -116,7 +113,7 @@ groundingAndRelation = do
       , "editor <= { pkgs.neovim in environment.systemPackages }"
       , "terminal(f) <= { terminal . font = f }"
       , "ssh(p) <= { services.ssh.enable = true, services.ssh.ports has p }"
-      , "sync <= { ssh(22), assume(\"peer reachable\") }"
+      , "sync <= { ssh(22), services.ssh.ports has 23 }"
       , "empty <= {}"
       ]
 
@@ -254,13 +251,11 @@ unsafeFiles = do
       forward = Galois.lower connection (rootPurposes grounded)
       have = foldMap requirement
       enable = Assign enabled (Boolean True)
-      named = Text "bluetooth.nix"
       both = Set.fromList [audioFile, bluetoothFile]
       satisfied evidence = purposeCalls (Galois.upper connection (have (enable : evidence)))
       node call = maybe (fail ("missing node " ++ show call)) pure (Map.lookup call (groundedNodes grounded))
   equal "forward unsafe files are deduplicated" both (requirementUnsafe forward)
   equal "unsafe files are not facts" [enable] (requirementFacts forward)
-  equal "unsafe files are not assumptions" (Set.singleton named) (requirementAssumptions forward)
   equal "unsafe files never conflict" [] (conflictDetails forward)
   audioNode <- node audio
   deskNode <- node desk
@@ -269,11 +264,8 @@ unsafeFiles = do
   equal "a caller inherits unsafe files" both (requirementUnsafe (nodeLeaves deskNode))
 
   equal "unsafe files need explicit evidence" Set.empty (satisfied [])
-  equal "an assumption is no evidence of an unsafe file" Set.empty (satisfied [Assume named])
-  equal "an unsafe file is no evidence of an assumption" (Set.fromList [bluetooth, audio])
-    (satisfied [Unsafe bluetoothFile, Unsafe audioFile])
   equal "explicit evidence satisfies every call" (Set.fromList [bluetooth, audio, desk])
-    (satisfied [Unsafe bluetoothFile, Unsafe audioFile, Assume named])
+    (satisfied [Unsafe bluetoothFile, Unsafe audioFile])
   equal "interior keeps the supported unsafe files" (have [enable, Unsafe bluetoothFile])
     (Galois.interior connection (have [enable, Unsafe bluetoothFile, Unsafe otherFile]))
 
@@ -282,12 +274,12 @@ unsafeFiles = do
   equal "fewer unsafe files are below more" True (Galois.below one two)
   equal "more unsafe files are not below fewer" False (Galois.below two one)
   equal "distinct unsafe files are incomparable" False (Galois.below (have [Unsafe audioFile]) one)
-  joinLaws [mempty, one, two, have [Unsafe otherFile], have [Assume named], have [enable, Unsafe audioFile]]
+  joinLaws [mempty, one, two, have [Unsafe otherFile], have [enable, Unsafe audioFile]]
   where
     source = Text.unlines
       [ "bluetooth <= { hw.bluetooth = true, unsafe(\"bluetooth.nix\") }"
       , "audio <= { bluetooth, unsafe( \"audio.nix\" ), unsafe(\"bluetooth.nix\"), }"
-      , "desk <= { audio, bluetooth, assume(\"bluetooth.nix\") }"
+      , "desk <= { audio, bluetooth }"
       ]
 
 projects :: IO ()

@@ -44,7 +44,6 @@ jsonCall (Call name arguments) =
 jsonLeaves :: Requirements -> String
 jsonLeaves requirements = jsonObject
   [ ("facts", jsonFacts requirements)
-  , ("assumptions", jsonArray jsonValue (Set.toAscList (requirementAssumptions requirements)))
   , ("unsafe", jsonUnsafe requirements)
   ]
 
@@ -53,7 +52,6 @@ jsonFacts = jsonArray id . mapMaybe field . requirementFacts
   where
     field (Assign path value) = Just (render "set" path value)
     field (Member path value) = Just (render "member" path value)
-    field (Assume _) = Nothing
     field (Unsafe _) = Nothing
     render operation path value = jsonObject
       [("op", jsonString operation), ("path", jsonPath path), ("value", jsonValue value)]

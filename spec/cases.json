@@ -1,5 +1,5 @@
 [
-  {"name":"shared dependency","rules":{"a":["base",{"assume":"online"}],"b":["base",{"assume":"online"}],"base":[{"set":true}]},"roots":["a","b","a"],"expect":{"set":true,"assumptions":["online"]}},
+  {"name":"shared dependency","rules":{"a":["base"],"b":["base"],"base":[{"set":true}]},"roots":["a","b","a"],"expect":{"set":true}},
   {"name":"membership union","rules":{"a":[{"member":2},{"member":1}],"b":[{"member":2}]},"roots":["b","a"],"expect":{"members":[1,2]}},
   {"name":"exact list absorbs a member","rules":{"a":[{"set":[2,1,2]}],"b":[{"member":1},{"set":[2,1,2]}]},"roots":["a","b"],"expect":{"set":[2,1,2]}},
   {"name":"same list in reverse root order","rules":{"a":[{"set":[2,1,2]}],"b":[{"member":1}]},"roots":["b","a"],"expect":{"set":[2,1,2]}},

@@ -48,8 +48,8 @@ def fact(op, path, value):
     return {"op": op, "path": path, "value": value}
 
 
-def leaves(facts=(), assumptions=(), unsafe=()):
-    return {"facts": list(facts), "assumptions": list(assumptions), "unsafe": list(unsafe)}
+def leaves(facts=(), unsafe=()):
+    return {"facts": list(facts), "unsafe": list(unsafe)}
 
 
 def main():
@@ -77,16 +77,17 @@ def main():
     ]
     assert nodes["development"]["direct"] == leaves()
     assert nodes["sync"]["calls"] == [call("ssh", 22)]
-    assert nodes["sync"]["direct"] == leaves(assumptions=["peer reachable"])
-    assert nodes["sync"]["leaves"] == leaves(ssh_leaves, ["peer reachable"])
+    sync = fact("set", "services.rsyncd.enable", True)
+    assert nodes["sync"]["direct"] == leaves([sync])
+    assert nodes["sync"]["leaves"] == leaves([sync, *ssh_leaves])
 
     full = output(
         example, development, "sync", *ssh_facts,
-        "--have", 'assume("peer reachable")',
+        "--have", 'services.rsyncd.enable = true',
         "--have", 'terminal.font = "Iosevka"',
         "--have", "pkgs.neovim in environment.systemPackages",
     )
-    assert full["forward"] == {**report["forward"], "assumptions": ["peer reachable"]}
+    assert full["forward"] == leaves([sync, *report["forward"]["facts"]])
     assert full["satisfied"] == [
         call("development", "Iosevka"), call("editor"), call("ssh", 22),
         call("sync"), call("terminal", "Iosevka"),
@@ -118,11 +119,12 @@ def main():
     rejected(example, ["ssh"], "arity error")
     rejected(example, ["editor", "--candidate", "missing"], "undefined call")
     rejected(example, ["editor", "--have", "a.b has x"], "unbound parameter")
+    rejected(example, ["editor", "--have", 'assume("display")'], "unexpected")
 
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "test.dsl"
         source.write_text(
-            'a(x,y)<={b(x),b(y), assume(x),n has -14}\n'
+            'a(x,y)<={b(x),b(y),n has -14, n has 3}\n'
             'b(t) <= { p . q = t,}\n'
             'unused <= {}\n',
             encoding="utf-8",
@@ -136,8 +138,8 @@ def main():
         assert calls == [call("a", "tab\t雪", False), call("b", "tab\t雪"), call("b", False), call("unused")]
         assert report["satisfied"] == [call("b", "tab\t雪"), call("b", False), call("unused")]
         assert report["forward"] == leaves(
-            [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False), fact("member", "n", -14)],
-            ["tab\t雪"],
+            [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False),
+             fact("member", "n", -14), fact("member", "n", 3)],
         )
 
         assert report["conflicts"] == [{"path": "p.q", "values": [r'"tab\u0009雪"', "false"]}]
@@ -175,19 +177,19 @@ def main():
         source.write_text(
             'bluetooth <= { hw.bluetooth = true, unsafe("bluetooth.nix") }\n'
             'audio <= { bluetooth, unsafe("audio.nix"), unsafe("bluetooth.nix") }\n'
-            'desk <= { audio, bluetooth, assume("bluetooth.nix") }\n',
+            'desk <= { audio, bluetooth }\n',
             encoding="utf-8",
         )
         enabled = fact("set", "hw.bluetooth", True)
         # An unsafe file lies beside the source that names it, so the report spells it
-        # with the source's directory. The assumption with the same text stays bare.
+        # with the source's directory.
         def beside(name):
             return f"{temp}/{name}"
 
         both = [beside("audio.nix"), beside("bluetooth.nix")]
         report = output(source, "desk", "audio")
         assert report["sources"] == [str(source)]
-        assert report["forward"] == leaves([enabled], ["bluetooth.nix"], both)
+        assert report["forward"] == leaves([enabled], both)
         assert report["conflicts"] == []
         assert report["satisfied"] == []
         nodes = {node["call"]["name"]: node for node in report["nodes"]}
@@ -195,7 +197,7 @@ def main():
         assert nodes["bluetooth"]["location"] == {"file": str(source), "line": 1, "column": 1}
         assert nodes["audio"]["direct"] == leaves(unsafe=both)
         assert nodes["audio"]["leaves"] == leaves([enabled], unsafe=both)
-        assert nodes["desk"]["direct"] == leaves(assumptions=["bluetooth.nix"])
+        assert nodes["desk"]["direct"] == leaves()
         assert nodes["desk"]["leaves"] == report["forward"]
 
         def satisfied(*evidence, file=source, cwd=HERE):
@@ -205,11 +207,9 @@ def main():
         def unsafe(name):
             return f"unsafe({literal(beside(name))})"
 
-        assert satisfied('assume("bluetooth.nix")') == []
         assert satisfied('unsafe("bluetooth.nix")') == []
         assert satisfied(unsafe("bluetooth.nix")) == ["bluetooth"]
-        assert satisfied(unsafe("bluetooth.nix"), unsafe("audio.nix")) == ["audio", "bluetooth"]
-        assert satisfied(unsafe("bluetooth.nix"), unsafe("audio.nix"), 'assume("bluetooth.nix")') == [
+        assert satisfied(unsafe("bluetooth.nix"), unsafe("audio.nix")) == [
             "audio", "bluetooth", "desk",
         ]
         interior = output(
@@ -243,6 +243,8 @@ def main():
             ("a<={}", "duplicate rule"),
             ("b(p,p)<={}", "duplicate parameter"),
             ("b<={missing}", "undefined call"),
+            # A premise the compiler cannot check is no clause, so it never passes silently.
+            ('b<={assume("display")}', "undefined call assume"),
             ("b<={a(1)}", "arity error"),
             ("b(v)<={b(1)}", "cycle"),
             ("b<={c} c<={b}", "cycle"),
@@ -278,7 +280,6 @@ def projects():
     assert report["forward"]["unsafe"] == [
         "props/audio/audio.nix", "props/audio/shared.nix", "props/net/shared.nix",
     ]
-    assert report["forward"]["assumptions"] == ["display"]
     assert report["conflicts"] == []
     nodes = {node["call"]["name"]: node for node in report["nodes"]}
     assert set(nodes) == {"extra", "desktop", "editor", "display", "audio", "mixer", "bluetooth"}

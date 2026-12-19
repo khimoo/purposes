@@ -6,5 +6,5 @@ ssh(p) <= {
   services.ssh.ports has p,
   p in firewall.ports
 }
-sync <= { ssh(22), assume("peer reachable") }
+sync <= { ssh(22), services.rsyncd.enable = true }
 fonts(primary) <= { fonts.monospace = [primary, "Noto Sans Mono"] }

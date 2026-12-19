@@ -156,7 +156,6 @@ let
     closure = [ ];
     forward = {
       facts = [ ];
-      assumptions = [ ];
       unsafe = [ ];
     };
     interior = forward;
@@ -165,7 +164,6 @@ let
   compile =
     {
       pkgs,
-      evidence ? [ ],
       # DSL files and directories, as for sources.
       props ? null,
       # The calls to select, in DSL syntax.
@@ -183,7 +181,6 @@ let
         ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs (sourceArguments files ++ selected)} > "$out"
       '';
       report = if selected == [ ] then emptyReport else builtins.fromJSON (builtins.readFile output);
-      missingAssumptions = lib.subtractLists evidence report.forward.assumptions;
       fact = f: f // { path = lib.splitString "." f.path; };
 
       # The report spells an unsafe file as the directory of the DSL file that
@@ -237,8 +234,6 @@ let
     assert lib.assertMsg (unsafe == null || props == null)
       "purposes: with props, each unsafe file is the one beside the DSL file that names it; unsafe applies only to src";
     assert lib.assertMsg (builtins.isList selected) "purposes: select a list of calls";
-    assert lib.assertMsg (builtins.isList evidence)
-      "purposes: evidence must be a list of assumption values";
     assert lib.assertMsg (
       selected == [ ] || files != [ ]
     ) "purposes: no DSL files found for the selected calls";
@@ -246,27 +241,14 @@ let
       "purposes: conflicting requirements for ${lib.concatMapStringsSep "; " conflictMessage report.conflicts}";
     assert lib.assertMsg (problems == [ ]) "purposes: ${lib.concatStringsSep "; " problems}";
     {
-      inherit (report.forward) assumptions;
-      inherit report missingAssumptions;
+      inherit report;
       # What to review: with a resolver its keys, otherwise the module paths.
       unsafe = map (if unsafe == null then beside else baseNameOf) report.forward.unsafe;
-      # Adapters can inspect the report before deciding how to discharge its obligations.
-      module =
-        let
-          explain =
-            value:
-            let
-              owners = rulesWhere (node: builtins.elem value node.direct.assumptions);
-            in
-            "${owners} requires assume(${builtins.toJSON value})";
-        in
-        assert lib.assertMsg (missingAssumptions == [ ])
-          "purposes: missing evidence: ${lib.concatMapStringsSep "; " explain missingAssumptions}";
-        {
-          imports =
-            lib.optional (report.forward.facts != [ ]) (moduleFor (map fact report.forward.facts))
-            ++ map resolve report.forward.unsafe;
-        };
+      module = {
+        imports =
+          lib.optional (report.forward.facts != [ ]) (moduleFor (map fact report.forward.facts))
+          ++ map resolve report.forward.unsafe;
+      };
     };
 
   module =
@@ -274,10 +256,9 @@ let
     {
       from,
       select,
-      evidence ? [ ],
     }:
     (compile {
-      inherit pkgs evidence;
+      inherit pkgs;
       props = from;
       purposes = select;
     }).module;

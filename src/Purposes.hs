@@ -40,7 +40,6 @@ module Purposes
   , Requirements
   , requirement
   , requirementFacts
-  , requirementAssumptions
   , requirementUnsafe
   , Conflict(..)
   , conflictDetails
@@ -88,7 +87,7 @@ data Call a = Call Name [a]
 
 -- | 'Unsafe' names a manually written module that the compiler never reads.
 -- It holds no value, so parameters cannot reach it.
-data Fact a = Assign Path a | Member Path a | Assume a | Unsafe UnsafeFile
+data Fact a = Assign Path a | Member Path a | Unsafe UnsafeFile
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
 -- | A file name that ends in @.nix@, in the directory of the source whose rule
@@ -122,7 +121,7 @@ instance Semigroup Parsed where
 instance Monoid Parsed where
   mempty = Parsed []
 
-data Slot = Equality Path | Membership Path | Assumption deriving (Eq, Ord, Show)
+data Slot = Equality Path | Membership Path deriving (Eq, Ord, Show)
 data Requirements = Requirements (Map.Map Slot (Set.Set Value)) (Set.Set UnsafeFile)
   deriving (Eq, Show)
 
@@ -149,7 +148,6 @@ requirement :: Fact Value -> Requirements
 requirement fact = case fact of
   Assign path value -> one (Equality path) value
   Member path value -> one (Membership path) value
-  Assume value -> one Assumption value
   Unsafe file -> Requirements Map.empty (Set.singleton file)
   where
     one slot value = Requirements (Map.singleton slot (Set.singleton value)) Set.empty
@@ -161,10 +159,6 @@ requirementFacts (Requirements rows _) =
   where
     fieldFact (Equality path) = [Assign path]
     fieldFact (Membership path) = [Member path]
-    fieldFact Assumption = []
-
-requirementAssumptions :: Requirements -> Set.Set Value
-requirementAssumptions (Requirements rows _) = Map.findWithDefault Set.empty Assumption rows
 
 requirementUnsafe :: Requirements -> Set.Set UnsafeFile
 requirementUnsafe (Requirements _ files) = files
@@ -447,7 +441,7 @@ literal :: (String -> Either String a) -> Parser a
 literal check = stringLiteral >>= either fail pure . check
 
 factParser :: Parser UnsafeFile -> Parser (Fact Expr)
-factParser unsafeArgument = fieldFact <|> memberFact <|> assumption <|> unsafe
+factParser unsafeArgument = fieldFact <|> memberFact <|> unsafe
   where
     fieldFact = do
       (field, operation) <- P.try $
@@ -458,8 +452,6 @@ factParser unsafeArgument = fieldFact <|> memberFact <|> assumption <|> unsafe
       value <- P.try (exprParser <* keyword "in")
       field <- pathParser
       pure (Member field value)
-
-    assumption = Assume <$> (keyword "assume" *> parens exprParser)
 
     unsafe = Unsafe <$> (keyword "unsafe" *> parens unsafeArgument)
 
@@ -487,7 +479,7 @@ validate (Parsed declarations) = do
     rules = Map.fromList [(name, rule) | rule@(Rule _ name _ _) <- declarations]
 
     checkRule (Rule _ name parameters body) = do
-      when (name `elem` [Name "assume", Name "unsafe"]) (Left (ReservedRule name))
+      when (name == Name "unsafe") (Left (ReservedRule name))
       checkUnique (DuplicateParameter name) parameters
       traverse_ (checkParameter name) parameters
       traverse_ (checkClause name (Set.fromList parameters)) body
