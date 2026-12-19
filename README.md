@@ -1,6 +1,122 @@
 # Purposes
 
-`purposes` compiles purpose declarations into a finite relation between concrete calls and their requirements.
+Which settings can you remove when a machine stops serving a purpose?
+With Purposes, you select what the machine is for and write down sufficient
+conditions for each choice. The compiler follows those rules and produces a
+NixOS module. When you remove a purpose, it computes the requirements again
+from the remaining choices.
+
+## Two reasons to install Git
+
+Suppose a workstation is used for both development and code review. Save
+these rules in `props/work.dsl`.
+
+```text
+development <= { version_control, pkgs.neovim in environment.systemPackages }
+review <= { version_control, pkgs.delta in environment.systemPackages }
+version_control <= { pkgs.git in environment.systemPackages }
+editing <= { pkgs.neovim in environment.systemPackages }
+```
+
+Read the first rule from right to left. For this workstation, version control
+and Neovim together suffice for development. You decide whether that is a
+useful definition. To configure the machine, start on the left and follow
+the rule to find what to request.
+
+In your flake, use the compiler machine's `pkgs` and include the result in
+the target's NixOS modules.
+
+```nix
+let
+  plan = inputs.purposes.lib.compile {
+    inherit pkgs;
+    props = [ ./props ];
+    purposes = [ "development" "review" ];
+  };
+in {
+  imports = [ plan.module ];
+}
+```
+
+| Selected purposes | Packages requested by these rules |
+| --- | --- |
+| Development and review | Git, Neovim, delta |
+| Review only | Git, delta |
+| Development only | Git, Neovim |
+
+To turn the workstation into a review machine, remove `"development"` from
+the selection. Git stays because review still needs it. You never have to
+maintain a separate condition like `development || review` beside Git.
+The plan stops requesting Neovim. Another module may still install it.
+
+## Why the same rules answer two questions
+
+For a concrete call `c`, let `r(c)` collect its direct requirements and
+those of every call it makes. Combine requirements with a **join** `⊔`.
+The join keeps both sets of demands and drops redundant ones. For example,
+a required list `[22, 443]` already guarantees membership of `22`. Knowing
+both members would still leave their order and any extra ports open.
+
+The join is associative, commutative and idempotent. Grouping rules, changing
+their order or reaching Git twice gives the same requirements. Contradictions
+survive the join. If two purposes demand different exact lists for the same
+option, compilation for Nix fails and identifies the conflicting sources.
+
+Write `R ≤ T` when `T` covers every demand in `R`, or equivalently
+`R ⊔ T = T`. Fix the finite set of calls reached from the roots and any
+candidates. Within that set, the compiler can answer both questions.
+
+- **What do the selected calls require?** `F(S) = ⨆ { r(c) | c ∈ S }` combines the demands of the calls in `S`.
+- **Which calls does the evidence cover?** `G(T) = { c | r(c) ≤ T }` finds every call whose demands are covered by `T`.
+
+Together they form a **Galois connection**.
+
+```text
+F(S) ≤ T   ⇔   S ⊆ G(T)
+```
+
+The combined demands fit within `T` exactly when each selected call's demands
+fit within it. So `F(S)` is the least requirement covering the selection
+under your rules. This says nothing about the smallest possible OS installation.
+
+Try asking about `editing` without selecting it.
+
+```sh
+purposes --props props development review --candidate editing
+```
+
+Neither root calls `editing`. Yet the report's `closure`, which computes
+`G(F(S))`, includes it because development already requests Neovim. Adding
+`editing` to the selection would change no requirement. With only `review`
+selected, that implication disappears. The separate `satisfied` field uses
+evidence you supply with `--have`. The compiler never probes the running host.
+
+## Who checks what
+
+You choose the roots and define what suffices for each one. The compiler
+checks the rule graph, combines the symbolic requirements and reports
+conflicts. NixOS resolves packages and merges definitions from all modules.
+Purposes derives assertions from the same requirements and checks them
+against the merged option values. If another module forces the package
+list to exclude Git, the membership assertion fails. You can rely on that
+check without copying each host's expected package list into a test.
+
+A change to the rule itself also changes the assertion. Review the rule
+diff to catch a requirement removed by mistake. Options outside the plan
+can change through NixOS defaults, other modules or the effects of enabling
+a service. Pinning inputs helps reproduce a configuration. Whether a service
+works on a particular network still needs separate evidence.
+
+Use `assume` for a premise the caller must establish and `unsafe` for a
+handwritten module you trust. The compiler tracks both obligations. It
+cannot establish a premise or prove what a module or shell script does.
+
+The same separation works across users. For example,
+[flake_public](https://github.com/khimoo/flake_public/blob/7e2e72970b1a167af53bb0cc424b368d1012247f/lib/configurations.nix)
+compiles a plan per user. It combines machine requirements for NixOS and
+keeps each user's Home Manager requirements separate. The prefixes
+`nixos.` and `home.` are conventions of that repository. The DSL only needs
+to know how to combine requirements within a plan.
 
 The [mathematical specification](spec/semantics.md) defines requirements, conflicts and the Galois connection. Run `nix flake check` to run the library tests, the CLI tests, the [shared cases](spec/cases.json), and the Nix backend tests.
 
@@ -37,7 +153,7 @@ Two definitions of one name are an error. The error names each definition as `fi
 
 ## Mark manual modules
 
-`unsafe("bluetooth.nix")` marks a requirement that a manually written module fulfills. The module is the file `bluetooth.nix` in the directory of the DSL file whose rule names it. The compiler never reads that file. It reports the file under `unsafe`, so the report lists every file whose correctness you must check yourself.
+`unsafe("bluetooth.nix")` marks a requirement that a manually written module fulfills. The module is the file `bluetooth.nix` in the directory of the DSL file whose rule names it. The compiler never reads that file. The report lists the entry file under `unsafe`. Review it and any code it imports.
 
 ```text
 bluetooth <= {

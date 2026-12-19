@@ -18,9 +18,9 @@ sources, or reordering them changes nothing else.
 
 A concrete call is a rule name and a tuple of values. Validate names, arities,
 parameter bindings and acyclicity before expanding calls. Substitute arguments
-throughout each clause, including nested list elements. Let U be the finite
+throughout each clause, including nested list elements. Let C be the finite
 set of concrete calls reachable from the roots and candidates, including
-those starting calls. Candidates extend U without selecting additional roots.
+those starting calls. Candidates extend C without selecting additional roots.
 
 Values are typed. Lists compare element by element, including order and
 multiplicity. Package references compare by symbolic path during compilation.
@@ -56,10 +56,10 @@ The Nix backend rejects conflicting selections before emitting their values.
 ## Galois connection
 
 Let r(u) be the join of the direct requirements of u and the requirements
-of its callees. Order subsets of U by inclusion. For S ⊆ U and requirements R,
+of its callees. Order subsets of C by inclusion. For S ⊆ C and requirements R,
 
 - F(S) = ⨆ { r(u) | u ∈ S }, with F(∅) = ⊥.
-- G(R) = { u ∈ U | r(u) ≤ R }.
+- G(R) = { u ∈ C | r(u) ≤ R }.
 
 F(S) ≤ R iff every r(u) for u ∈ S is below R, which is equivalent to
 S ⊆ G(R). Hence F is left adjoint to G. The closure G ∘ F adds all calls
