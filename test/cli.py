@@ -43,8 +43,11 @@ def fact(op, path, value, segments=None):
     return {"op": op, "path": path, "segments": segments or path.split("."), "value": value}
 
 
-def block(file, line, column, code, path=()):
-    return {"file": str(file), "line": line, "column": column, "path": list(path), "code": code}
+def block(file, line, column, code, path=(), args=()):
+    return {
+        "file": str(file), "line": line, "column": column,
+        "path": list(path), "args": list(args), "code": code,
+    }
 
 
 def places(entries):
@@ -250,83 +253,199 @@ def main():
             source.write_text("a<={}\n" + rule, encoding="utf-8")
             rejected(source, ["a"], message)
 
-    prefixes()
+    named_arguments()
+    argument_requirements()
+    unsafe_arguments()
     projects()
     print("CLI verification passed")
 
 
-def prefixes():
-    """--prefixes turns declared option paths into concrete ones before all comparisons."""
+def named_arguments():
+    """--args fills @name in option paths and values before all comparisons."""
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "test.dsl"
         source.write_text(
-            'a <= { hm.x.list = [1], 2 in system.hm.list, p.q = pkgs.hm, hm.unsafe ```nix\n'
+            'a <= { @hm.x.list = [1], 2 in @system.hm.list, p.q = pkgs.hm, @hm.unsafe ```nix\n'
             '{ }\n'
-            '```, system.deep.unsafe ```nix\n'
+            '```, @system.deep.unsafe ```nix\n'
             '{ }\n'
             '```, unsafe ```nix\n'
             '{ }\n'
             '``` }\n'
-            'b <= { direct.x.list has 2, direct.x.list has 1 }\n'
-            'c <= { unknown.x = 1 }\n'
-            'd <= { unknown.unsafe ```nix\n'
-            '{ }\n'
-            '``` }\n'
-            'e <= { system = 1 }\n'
-            'f <= { c }\n',
+            'b <= { @direct.x.list has 2, @direct.x.list has 1 }\n'
+            'c(user) <= { hm.x = user, hm.y = @user, @user in hm.z, hm.l = [[@user], true] }\n'
+            'd <= { c("literal"), leaf(@user), leaf([@user]) }\n'
+            'leaf(v) <= { leaf has v }\n'
+            'e <= { @option = 1 }\n'
+            'f <= { @option has @option-value, @hm.unsafe = 2 }\n',
             encoding="utf-8",
         )
         user = ["home-manager", "users", "first.last"]
-        mapping = json.dumps({"hm": user, "system": [], "p": ["p"], "direct": user})
+        args = json.dumps({
+            "hm": {"path": user}, "direct": {"path": user}, "system": {"path": []},
+            "option": {"path": ["one"]}, "option-value": [1, ["x", False]],
+            "user": 'al"ice ${x}', "unused": [],
+        })
 
-        def mapped(*args):
-            return output(source, *args, "--prefixes", mapping)
+        def bound(*rest):
+            return output(source, *rest, "--args", args)
 
         path = "home-manager.users.first.last.x.list"
         exact = fact("set", path, [1], [*user, "x", "list"])
         member = fact("member", path, 2, [*user, "x", "list"])
         expected = leaves(
             [exact, fact("set", "p.q", {"ref": "pkgs.hm"}), fact("member", "hm.list", 2)],
-            [block(source, 1, 71, "{ }\n", user), block(source, 3, 25, "{ }\n", ["deep"]),
+            [block(source, 1, 74, "{ }\n", user), block(source, 3, 26, "{ }\n", ["deep"]),
              block(source, 5, 13, "{ }\n")],
         )
-        report = mapped("a")
+        report = bound("a")
         assert report["forward"] == expected
         assert report["nodes"][0]["direct"] == report["nodes"][0]["leaves"] == expected
 
-        # Two prefixes with one destination name one option.
-        both = mapped("a", "b")
+        # Two arguments with one path name one option.
+        both = bound("a", "b")
         assert both["conflicts"] == [{"path": path, "values": ["[1]"], "missing": ["2"]}]
         assert member in both["forward"]["facts"]
-        assert output(source, "a", "b")["conflicts"] == []
 
-        # Evidence is concrete, and candidates are mapped before the reverse lookup.
+        # Evidence is concrete, and candidates are resolved before the reverse lookup.
         have = 'home-manager.users."first.last".x.list = [2, 1]'
-        assert mapped("--candidate", "b", "--have", have)["satisfied"] == [call("b")]
-        assert mapped("--candidate", "b", "--have", "direct.x.list = [2, 1]")["satisfied"] == []
-        assert mapped(
+        assert bound("--candidate", "b", "--have", have)["satisfied"] == [call("b")]
+        assert bound("--candidate", "b", "--have", "direct.x.list = [2, 1]")["satisfied"] == []
+        assert bound(
             "--candidate", "b", "--have", "home-manager.users.first.last.x.list = [2, 1]",
         )["satisfied"] == []
 
-        # Without the option the paths stay as they are, and unused rules need no prefix.
-        assert output(source, "c")["forward"] == leaves([fact("set", "unknown.x", 1)])
-        assert output(source, "b", "--prefixes", '{"direct":[]}')["forward"]["facts"] == [
-            fact("member", "x.list", 1), fact("member", "x.list", 2),
+        # A path without @ stays as written, and a parameter can share an argument's name.
+        name = 'al"ice ${x}'
+        report = bound("d")
+        assert report["forward"]["facts"] == [
+            fact("set", "hm.l", [[name], True]), fact("set", "hm.x", "literal"),
+            fact("set", "hm.y", name), fact("member", "hm.z", name),
+            fact("member", "leaf", name), fact("member", "leaf", [name]),
         ]
-        for args, message in (
-            (["f"], f"{source}:9:1: no prefix is given for the path unknown.x"),
-            (["b", "--candidate", "c"], "no prefix is given for the path unknown.x"),
-            (["d"], f"{source}:10:23: no prefix is given for the path unknown.unsafe"),
-            (["e"], "the path system names no option under its prefix"),
-        ):
-            rejected(source, [*args, "--prefixes", mapping], message)
+        nodes = {node["call"]["name"]: node for node in report["nodes"]}
+        assert nodes["d"]["calls"] == [call("c", "literal"), call("leaf", name), call("leaf", [name])]
+        assert bound("e", "f")["forward"]["facts"] == [
+            fact("set", "home-manager.users.first.last.unsafe", 2, [*user, "unsafe"]),
+            fact("set", "one", 1), fact("member", "one", [1, ["x", False]]),
+        ]
+
+        root = ["--args", '{"option":{"path":[]}}']
+        rejected(source, ["e", *root], f"{source}:12:8: @option is the root, which is no option")
+        rejected(source, ["leaf(@user)", "--args", args], "@user has a value only inside a rule")
+        rejected(source, ["b", "--have", "@hm.x = 1", "--args", args], "unexpected")
+        rejected(source, ["b", "--prefixes", args], "usage:")
         for bad, message in (
-            ("[]", "expected a JSON object"), ("{", "expected a JSON object"),
-            ('{"hm":"x"}', "expected a JSON object"), ('{"hm":[1]}', "expected a JSON object"),
-            ('{"hm":[],"hm":[]}', "expected a JSON object"), ('{"a.b":[]}', "is not a path component"),
+            ("[]", "expected a JSON object"), ("{", "malformed or unsupported JSON"),
+            ('{"hm":null}', "malformed or unsupported JSON"), ('{"hm":1.5}', "malformed or unsupported JSON"),
+            ('{"hm":1,"hm":1}', "malformed or unsupported JSON"),
+            ('{"hm":{}}', "hm: expected"), ('{"hm":{"path":"x"}}', "hm: expected"),
+            ('{"hm":{"path":[1]}}', "hm: expected"), ('{"hm":{"path":[""]}}', "hm: expected"),
+            ('{"hm":{"path":[],"x":1}}', "hm: expected"), ('{"hm":{"ref":"pkgs.x"}}', "hm: expected"),
+            ('{"hm":[{"path":[]}]}', "hm: expected"), ('{"a.b":1}', "is not a name"), ('{"@a":1}', "is not a name"),
         ):
-            rejected(source, ["b", "--prefixes", bad], message)
-        rejected(source, ["b", "--prefixes", mapping, "--prefixes", mapping], "given twice")
+            rejected(source, ["b", "--args", bad], message)
+        rejected(source, ["b", "--args", args, "--args", args], "given twice")
+
+        for rule, message in (
+            ("b<={x=@y.z}", "unexpected"), ("b<={@ y=1}", "unexpected"), ("b<={@y}", "unexpected"),
+            ("b(@y)<={}", "unexpected"), ("b<={x.@y=1}", "unexpected"),
+            ("b<={x=y}", "unbound parameter y; write @y for a named argument"),
+            ("b<={x=@y, @y.z=1}", f"{source}:2:1: in rule b: @y is a Value at {source}:2:7 but a Path at {source}:2:11"),
+            ("b<={c, x=@y} c<={@y.z=1}", "in rule b: @y is a Path"),
+        ):
+            source.write_text("a<={}\n" + rule, encoding="utf-8")
+            rejected(source, ["a"], message)
+
+
+def argument_requirements():
+    """The report infers what each rule needs, and only reached rules need values."""
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp) / "test.dsl"
+        source.write_text(
+            'desktop <= { shell, plain }\n'
+            'shell <= {\n'
+            '  git(@user),\n'
+            '  @hm.zsh = true,\n'
+            '}\n'
+            'git(name) <= { @hm.git = name }\n'
+            'plain <= { x = 1 }\n'
+            'unused <= { desktop, @other.unsafe([@extra]) ```nix\n'
+            '{ }\n'
+            '``` }\n'
+            'other-use <= { @user.x = 1 }\n',
+            encoding="utf-8",
+        )
+        shell = {"hm": "Path", "user": "Value"}
+        args = ["--args", '{"user":"alice","hm":{"path":[]}}']
+        report = output(source, "desktop", *args)
+        assert {node["call"]["name"]: node["required"] for node in report["nodes"]} == {
+            "desktop": shell, "shell": shell, "git": {"hm": "Path"}, "plain": {},
+        }
+        assert report["rules"] == [
+            {"name": "desktop", "required": shell},
+            {"name": "shell", "required": shell},
+            {"name": "git", "required": {"hm": "Path"}},
+            {"name": "plain", "required": {}},
+            {"name": "unused", "required": {**shell, "other": "Path", "extra": "Value"}},
+            {"name": "other-use", "required": {"user": "Path"}},
+        ]
+        # Introspection needs no values.
+        assert output(source, "plain")["rules"] == report["rules"]
+
+        chain = "called through desktop -> shell; desktop requires hm: Path, user: Value"
+        for selection, given, message in (
+            (["desktop"], "{}",
+             f"{source}:3:7: in rule shell: missing argument user, expected a Value; {chain}"),
+            (["desktop"], '{"user":{"path":["x"]}}',
+             f"{source}:3:7: in rule shell: argument user is a Path, expected a Value; {chain}"),
+            (["desktop"], '{"user":"alice"}',
+             f"{source}:4:3: in rule shell: missing argument hm, expected a Path; {chain}"),
+            (["git(1)"], '{"hm":["x"]}',
+             f"{source}:6:16: in rule git: argument hm is a Value, expected a Path; git requires hm: Path"),
+            (["plain", "--candidate", "shell"], "{}", "missing argument user"),
+            # One argument cannot serve two selected rules that differ in its kind.
+            (["desktop", "other-use"], args[1],
+             f"{source}:11:16: in rule other-use: argument user is a Value, expected a Path"),
+        ):
+            rejected(source, [*selection, "--args", given], message)
+        rejected(source, ["desktop"], "missing argument user")
+
+
+def unsafe_arguments():
+    """An unsafe block carries concrete values next to its unchanged code."""
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp) / "test.dsl"
+        code = 'user: extra: { x = "${user}"; }\n'
+        source.write_text(
+            'a(p) <= { unsafe(@user, [p, 2, pkgs.hello]) ```nix\n' + code + '```,\n'
+            '  @hm.unsafe(true) ```nix\n' + code + '``` }\n'
+            'b <= { a("x"), a("y"), a("x") }\n'
+            'c <= { hm.deep.unsafe() ```nix\n``` }\n',
+            encoding="utf-8",
+        )
+        args = ["--args", '{"user":"alice","hm":{"path":["home"]}}']
+
+        def first(value):
+            return block(source, 1, 45, code, args=["alice", [value, 2, {"ref": "pkgs.hello"}]])
+
+        second = block(source, 4, 20, code, ["home"], [True])
+        report = output(source, "b", "c", *args)
+        # Different values make different blocks. Equal ones are one block.
+        assert report["forward"]["unsafe"] == [
+            first("x"), first("y"), second, block(source, 8, 25, "", ["hm", "deep"]),
+        ]
+        direct = [node["direct"]["unsafe"] for node in report["nodes"] if node["call"]["name"] == "a"]
+        assert direct == [[first("x"), second], [first("y"), second]]
+        for rule, message in (
+            ("a<={unsafe(x) ```nix\n``` }", "unbound parameter x"),
+            ("a<={unsafe([x]) ```nix\n``` }", "unbound parameter x"),
+            ("a<={unsafe(@x.y) ```nix\n``` }", "unexpected"),
+            ("a<={unsafe(1 ```nix\n``` }", "unexpected"),
+            ("a<={unsafe(@x) ```nix\n``` }", "missing argument x, expected a Value"),
+        ):
+            source.write_text(rule, encoding="utf-8")
+            rejected(source, ["a"], message)
 
 
 def projects():

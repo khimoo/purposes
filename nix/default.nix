@@ -82,17 +82,19 @@ let
     in
     lib.setAttrByPath first.path (resolve pkgs value);
 
-  # The JSON form of facts that Purposes.Manifest reads. Package references and
-  # strings that carry store paths have no meaning outside their package set.
+  # Package references and strings that carry store paths have no meaning outside
+  # their package set.
+  portable =
+    value:
+    builtins.isBool value
+    || builtins.isInt value
+    || (builtins.isString value && !builtins.hasContext value)
+    || (builtins.isList value && builtins.all portable value);
+
+  # The JSON form of facts that Purposes.Manifest reads.
   manifest =
     facts:
     let
-      portable =
-        value:
-        builtins.isBool value
-        || builtins.isInt value
-        || (builtins.isString value && !builtins.hasContext value)
-        || (builtins.isList value && builtins.all portable value);
       dotted =
         path:
         assert lib.assertMsg (builtins.all (
@@ -180,6 +182,7 @@ let
     roots = [ ];
     candidates = [ ];
     nodes = [ ];
+    rules = [ ];
     conflicts = [ ];
     satisfied = [ ];
     closure = [ ];
@@ -190,24 +193,46 @@ let
     interior = forward;
   };
 
+  # The values of free variables for the compiler. An attribute set is a path only
+  # if path is its one attribute, so that a derivation never passes for one.
+  # toJSON would also accept floats, null, Nix paths and derivations.
+  arguments =
+    args:
+    let
+      component = s: builtins.isString s && s != "" && !builtins.hasContext s;
+      isPath =
+        value:
+        builtins.isAttrs value
+        && builtins.attrNames value == [ "path" ]
+        && builtins.isList value.path
+        && builtins.all component value.path;
+      check =
+        name: value:
+        lib.assertMsg (isPath value || portable value)
+          "purposes: args.${name} must be a boolean, an integer, a string without store paths, a list of these, or { path = [ ... ]; } with nonempty names";
+    in
+    assert lib.assertMsg (builtins.isAttrs args) "purposes: args must be an attribute set";
+    assert builtins.all (name: check name args.${name}) (builtins.attrNames args);
+    builtins.toJSON args;
+
   # Resolve destinations before combining selections. Keep the original source
   # locations on the report for diagnostics, even after paths converge.
   selection =
     pkgs: sources:
     {
       select,
-      prefixes ? null,
+      args ? { },
     }:
     let
-      args =
+      commandLine =
         sources.arguments
-        ++ lib.optionals (prefixes != null) [
-          "--prefixes"
-          (builtins.toJSON prefixes)
+        ++ [
+          "--args"
+          (arguments args)
         ]
         ++ select;
       output = pkgs.runCommand "purposes.json" { } ''
-        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs args} > "$out"
+        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs commandLine} > "$out"
       '';
       report =
         if select == [ ] then
@@ -253,12 +278,12 @@ let
     {
       from,
       select ? null,
-      prefixes ? null,
+      args ? { },
       selections ? null,
       localRoot ? [ ],
     }:
     let
-      inputs = if selections == null then [ { inherit select prefixes; } ] else selections;
+      inputs = if selections == null then [ { inherit select args; } ] else selections;
       sources = import ./sources.nix {
         inherit lib pkgs from;
         stage = "${compiler pkgs}/libexec/stage";
@@ -267,13 +292,25 @@ let
       facts = lib.concatMap (merge raw) (grouped (lib.concatMap (p: p.facts) raw));
       blocks = lib.unique (lib.concatMap (p: p.unsafe) raw);
       load = sources.modules blocks;
-      withModule = block: block // { module = load block; };
+      # The generated file stays free of values, which Nix passes as arguments.
+      apply =
+        block:
+        lib.foldl' (
+          function: value:
+          if lib.isFunction function then
+            function value
+          else
+            throw "purposes: the unsafe block at ${location block} must be a function of its ${toString (builtins.length block.args)} values"
+        ) (load block) block.args;
+      withModule = block: block // { module = apply block; };
       plans = map (p: p // { unsafe = map withModule p.unsafe; }) raw;
       isLocal = entry: lib.take (builtins.length localRoot) entry.path == localRoot;
       relative = entry: lib.drop (builtins.length localRoot) entry.path;
       partition = builtins.partition isLocal facts;
       localFacts = map (f: f // { path = relative f; }) partition.right;
       outside = builtins.filter (b: !isLocal b) blocks;
+      # Values exist before the target supplies pkgs, so none can name a package.
+      symbolic = builtins.filter (b: !portable b.args) blocks;
       # A function also works for submodules using shorthandOnlyDefinesConfig.
       place =
         block:
@@ -283,6 +320,7 @@ let
             key = builtins.toJSON [
               (location block)
               path
+              block.args
             ];
             _file = location block;
             imports = [ block.module ];
@@ -291,8 +329,8 @@ let
         if path == [ ] then wrapper else { config = lib.setAttrByPath path ({ ... }: wrapper); };
     in
     assert lib.assertMsg (
-      (select == null) != (selections == null) && (selections == null || prefixes == null)
-    ) "purposes: pass select with optional prefixes, or selections";
+      (select == null) != (selections == null) && (selections == null || args == { })
+    ) "purposes: pass select with optional args, or selections";
     assert lib.assertMsg (
       builtins.isList inputs
       && builtins.isList localRoot
@@ -302,6 +340,10 @@ let
       "purposes: cannot check external unsafe modules at ${
         lib.concatMapStringsSep ", " location outside
       }";
+    assert lib.assertMsg (symbolic == [ ])
+      "purposes: cannot pass a package reference to the unsafe modules at ${
+        lib.concatMapStringsSep ", " location symbolic
+      }; use the pkgs argument of each module";
     builtins.deepSeq facts {
       inherit plans facts;
       selected = lib.sort lib.lessThan (lib.unique (lib.concatMap (p: p.selected) plans));

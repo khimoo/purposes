@@ -3,7 +3,7 @@ module Main (main) where
 import Control.Monad (when)
 import Data.List (intercalate, isPrefixOf)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Purposes
@@ -20,39 +20,39 @@ main = do
   case arguments of
     ["--help"] -> putStrLn usage
     _ -> do
-      (paths, named, mapping, query) <- either die pure (parseArguments arguments)
+      (paths, named, bindings, query) <- either die pure (parseArguments arguments)
       collected <- checked (readSources paths)
       given <- traverse (\(name, file) -> checked (readSource name file)) named
       project <- either (die . show) pure (loadProject (collected ++ given))
-      grounded <- either (die . show) pure (ground mapping (projectRules project) query)
+      grounded <- either (die . show) pure (instantiateWith bindings (projectRules project) query)
       putStrLn (jsonReport project query grounded)
   where
     checked action = action >>= either (die . show) pure
-    ground = maybe instantiate instantiateWith
 
 usage :: String
 usage = intercalate "\n"
   [ "usage: purposes [--props PATH]... [--source NAME FILE]... [PATH] ROOT..."
-  , "                [--candidate CALL]... [--have FACT]... [--prefixes JSON]"
+  , "                [--candidate CALL]... [--have FACT]... [--args JSON]"
   , "Without --props or --source, the first argument is the PATH."
   , "--props PATH       read the file PATH, or every .dsl file below the directory PATH"
   , "--source NAME FILE read FILE as the source NAME, reported exactly as given"
   , "--have FACT        assume a fact about a concrete option path"
-  , "--prefixes JSON    replace the first component of each option path, such as"
-  , "                   {\"hm\":[\"home-manager\",\"users\",\"alice\"],\"system\":[]}"
+  , "--args JSON        give the named arguments that rules use as @name, such as"
+  , "                   {\"user\":\"alice\",\"hm\":{\"path\":[\"home-manager\",\"users\",\"alice\"]}}"
+  , "                   a path can start an option path, and {\"path\":[]} is the root"
   ]
 
-data Arguments = Arguments
+data Options = Options
   { argumentPaths :: [FilePath]
   , argumentNamed :: [(FilePath, FilePath)]
   , argumentRest :: [String]
-  , argumentPrefixes :: Maybe Prefixes
+  , argumentBindings :: Maybe Arguments
   , argumentQuery :: Query
   }
 
-parseArguments :: [String] -> Either String ([FilePath], [(FilePath, FilePath)], Maybe Prefixes, Query)
+parseArguments :: [String] -> Either String ([FilePath], [(FilePath, FilePath)], Arguments, Query)
 parseArguments arguments = do
-  parsed <- go arguments (Arguments [] [] [] Nothing (Query [] [] mempty))
+  parsed <- go arguments (Options [] [] [] Nothing (Query [] [] mempty))
   (paths, roots) <- case (reverse (argumentPaths parsed), argumentNamed parsed, reverse (argumentRest parsed)) of
     ([], [], path : rest) -> Right ([path], rest)
     ([], [], []) -> Left usage
@@ -60,7 +60,7 @@ parseArguments arguments = do
   calls <- traverse (fromArgument "root" parseCall) roots
   let query = argumentQuery parsed
   when (null calls && null (queryCandidates query)) (Left usage)
-  pure (paths, reverse (argumentNamed parsed), argumentPrefixes parsed, query
+  pure (paths, reverse (argumentNamed parsed), fromMaybe Map.empty (argumentBindings parsed), query
     { queryRoots = calls
     , queryCandidates = reverse (queryCandidates query)
     })
@@ -80,27 +80,34 @@ parseArguments arguments = do
       fact <- fromArgument "--have" parseFact input
       let query = argumentQuery parsed
       go rest parsed { argumentQuery = query { queryHave = requirement fact <> queryHave query } }
-    go ("--prefixes" : input : rest) parsed = do
-      when (isJust (argumentPrefixes parsed)) (Left "--prefixes: given twice")
-      mapping <- either (Left . ("--prefixes: " ++)) Right (parsePrefixes (Text.pack input))
-      go rest parsed { argumentPrefixes = Just mapping }
+    go ("--args" : input : rest) parsed = do
+      when (isJust (argumentBindings parsed)) (Left "--args: given twice")
+      bindings <- either (Left . ("--args: " ++)) Right (parseBindings (Text.pack input))
+      go rest parsed { argumentBindings = Just bindings }
     go (input : rest) parsed
       | "--" `isPrefixOf` input = Left usage
       | otherwise = go rest parsed { argumentRest = input : argumentRest parsed }
 
-parsePrefixes :: Text.Text -> Either String Prefixes
-parsePrefixes input = case parseJson input of
-  Right (Object members) -> prefixes . Map.fromList <$> traverse entry members
-  _ -> Left expected
+-- | No error carries a value from the input.
+parseBindings :: Text.Text -> Either String Arguments
+parseBindings input = case parseJson input of
+  Left (line, column) ->
+    Left ("malformed or unsupported JSON at line " ++ show line ++ ", column " ++ show column)
+  Right (Object members) -> Map.fromList <$> traverse entry members
+  Right _ -> Left "expected a JSON object from names to arguments"
   where
-    expected = "expected a JSON object from path components to lists of strings"
-    entry (key, Array items) = (,) <$> name (Text.pack key) <*> traverse component items
-    entry _ = Left expected
-    component (Literal (Text text)) = Right (Text.pack text)
-    component _ = Left expected
-    name key = case parseName key of
-      Right parsed | nameText parsed == key -> Right parsed
-      _ -> Left (show key ++ " is not a path component")
+    entry (key, json) = (,) <$> name key <*> maybe (Left (key ++ expected)) Right (binding json)
+    expected = ": expected a boolean, an integer, a string, a list of these, or {\"path\":[NAME...]}"
+    binding (Object [("path", Array items)]) = PathArgument <$> traverse component items
+    binding json = ValueArgument <$> value json
+    component (Literal (Text text)) | not (null text) = Just (Text.pack text)
+    component _ = Nothing
+    value (Literal literal) = Just literal
+    value (Array items) = List <$> traverse value items
+    value (Object _) = Nothing
+    name key = case parseName (Text.pack key) of
+      Right parsed | nameText parsed == Text.pack key -> Right parsed
+      _ -> Left (show key ++ " is not a name")
 
 jsonReport :: Project -> Query -> Grounded -> String
 jsonReport project query grounded = jsonObject
@@ -113,18 +120,24 @@ jsonReport project query grounded = jsonObject
   , ("interior", jsonLeaves (interior connection have))
   , ("conflicts", jsonArray jsonConflict (conflictDetails leaves))
   , ("nodes", jsonArray (jsonNode (projectRules project)) (Map.toAscList (groundedNodes grounded)))
+  , ("rules", jsonArray rule (ruleNames (projectParsed project)))
   ]
   where
     connection = relation grounded
     roots = rootPurposes grounded
     leaves = lower connection roots
     have = queryHave query
+    rule name = jsonObject
+      [ ("name", jsonString (Text.unpack (nameText name)))
+      , ("required", jsonRequired (ruleRequired (projectRules project) name))
+      ]
     calls = jsonArray jsonCall . Set.toAscList . purposeCalls
 
 jsonNode :: Validated -> (Call Value, Node) -> String
 jsonNode rules (call@(Call name _), node) = jsonObject
   [ ("call", jsonCall call)
   , ("location", maybe "null" jsonLocation (ruleLocation rules name))
+  , ("required", jsonRequired (ruleRequired rules name))
   , ("calls", jsonArray jsonCall (nodeCalls node))
   , ("direct", jsonLeaves (nodeFacts node))
   , ("leaves", jsonLeaves (nodeLeaves node))

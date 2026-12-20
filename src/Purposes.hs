@@ -18,8 +18,11 @@ module Purposes
   , ruleLocations
   , ruleLocation
   , validate
-  , Prefixes
-  , prefixes
+  , ArgumentKind(..)
+  , ruleRequired
+  , Argument(..)
+  , Arguments
+  , ArgumentError(..)
   , instantiate
   , instantiateWith
   , relation
@@ -54,7 +57,7 @@ module Purposes
   ) where
 
 import Control.Exception (Exception, throw)
-import Control.Monad (foldM, unless, void, when)
+import Control.Monad (foldM, guard, unless, void, when)
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (traverse_)
@@ -87,7 +90,6 @@ data Value = Text String | Number Integer | Boolean Bool | Package Path | List [
 data Call a = Call Name [a]
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
--- | 'Unsafe' holds no value, so parameters cannot reach it.
 data Fact a = Assign Path a | Member Path a | Unsafe UnsafeModule
   deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
@@ -97,13 +99,40 @@ data UnsafeModule = UnsafeModule
   { unsafeLocation :: Location
   , unsafePath :: [Text]
   -- ^ The option path at which the module applies; empty for the top level.
+  , unsafeArguments :: [Value]
+  -- ^ The values to which the module expression is applied, in order.
   , unsafeCode :: Text
   } deriving (Eq, Ord, Show)
 
-data Expr = Constant Value | Parameter Name | Sequence [Expr]
+-- | 'Reference' is a named argument, written @\@name@. Parameters of rules have
+-- a separate namespace.
+data Expr = Constant Value | Parameter Name | Reference Location Name | Sequence [Expr]
 
-data Clause a = Invoke (Call a) | Assert (Fact a)
-  deriving (Functor, Foldable, Traversable)
+-- | A declared option path: a literal, or components below a named argument.
+data Target literal = Literal literal | Under Location Name [Text]
+
+data Operator = Equals | Includes
+
+data Setting path = Setting Operator path Expr
+
+data Clause
+  = Invoke (Call Expr)
+  | Assert (Setting (Target Path))
+  | Embed Location (Target [Text]) [Expr] Text
+
+-- | What a named argument stands for.
+data ArgumentKind = PathKind | ValueKind deriving (Eq, Ord)
+
+instance Show ArgumentKind where
+  show PathKind = "Path"
+  show ValueKind = "Value"
+
+-- | A named argument. The components of a path replace @\@name@ at the start of
+-- an option path, and an empty list is the root.
+data Argument = PathArgument [Text] | ValueArgument Value
+  deriving (Eq, Show)
+
+type Arguments = Map.Map Name Argument
 
 -- | A 1-based line and column in a named source.
 data Location = Location
@@ -112,14 +141,19 @@ data Location = Location
   , locationColumn :: Int
   } deriving (Eq, Ord, Show)
 
-data Rule = Rule Location Name [Name] [Clause Expr]
+data Rule = Rule Location Name [Name] [Clause]
 
 type Rules = Map.Map Name Rule
+
+-- | The kind of each named argument, with one place that needs it.
+type Needs = Map.Map Name (ArgumentKind, Location)
 
 -- | Rules in declaration order. '(<>)' puts the rules of several sources into
 -- one namespace; 'validate' then rejects a name that two of them define.
 newtype Parsed = Parsed [Rule]
-newtype Validated = Validated Rules
+
+-- | Rules, and for each of them the arguments that it and its callees need.
+data Validated = Validated Rules (Map.Map Name Needs)
 
 instance Semigroup Parsed where
   Parsed a <> Parsed b = Parsed (a ++ b)
@@ -232,6 +266,8 @@ data ValidationError
   | ReservedParameter Name Name
   | InvalidRule Name Error
   | RuleCycle [Name]
+  | MixedArgument Name Name (ArgumentKind, Location) (ArgumentKind, Location)
+  -- ^ The rule needs one argument as two kinds, at the given places.
   deriving Eq
 
 instance Show ValidationError where
@@ -241,7 +277,12 @@ instance Show ValidationError where
   show (ReservedRule name) = renderName name ++ " is reserved"
   show (ReservedParameter name parameter) =
     inRule name ("reserved parameter " ++ renderName parameter)
+  show (InvalidRule name err@(UnboundParameter parameter)) =
+    inRule name (show err ++ "; write @" ++ renderName parameter ++ " for a named argument")
   show (InvalidRule name err) = inRule name (show err)
+  show (MixedArgument name key (kind, at) (other, otherAt)) = inRule name $
+    "@" ++ renderName key ++ " is a " ++ show kind ++ " at " ++ renderLocation at
+      ++ " but a " ++ show other ++ " at " ++ renderLocation otherAt
   show (RuleCycle names) = "cycle among rules: " ++ intercalate ", " (map renderName names)
 
 data Error
@@ -249,11 +290,35 @@ data Error
   | ArityMismatch Name Int Int
   | UnboundParameter Name
   | PurposeOutsideUniverse (Call Value)
-  | UnmappedPath Location Path
-  -- ^ The first component of a declared path has no prefix.
-  | EmptyPath Location Path
-  -- ^ The prefix of a declared path leaves no option to set.
+  | InvalidArgument ArgumentError
+  | EmptyPath Location Name
+  -- ^ The argument is the root, and no component follows it.
   deriving Eq
+
+-- | A reached rule needs an argument that is missing or has the other kind.
+data ArgumentError = ArgumentError
+  { argumentName :: Name
+  , argumentExpected :: ArgumentKind
+  , argumentGiven :: Maybe ArgumentKind
+  , argumentLocation :: Location
+  , argumentCalls :: NonEmpty Name
+  -- ^ The calls from a root or candidate to the rule that uses the argument.
+  , argumentRequired :: Map.Map Name ArgumentKind
+  -- ^ Every argument that this root or candidate needs.
+  } deriving Eq
+
+instance Show ArgumentError where
+  show err = renderLocation (argumentLocation err) ++ ": "
+    ++ inRule (NonEmpty.last calls) problem
+    ++ concat ["; called through " ++ intercalate " -> " (map renderName (NonEmpty.toList calls)) | length calls > 1]
+    ++ "; " ++ renderName (NonEmpty.head calls) ++ " requires "
+    ++ intercalate ", " [renderName name ++ ": " ++ show kind | (name, kind) <- Map.toAscList (argumentRequired err)]
+    where
+      calls = argumentCalls err
+      problem = case argumentGiven err of
+        Nothing -> "missing argument " ++ renderName (argumentName err) ++ ", expected a " ++ show (argumentExpected err)
+        Just given -> "argument " ++ renderName (argumentName err) ++ " is a " ++ show given
+          ++ ", expected a " ++ show (argumentExpected err)
 
 instance Show Error where
   show (UndefinedCall name) = "undefined call " ++ renderName name
@@ -262,10 +327,9 @@ instance Show Error where
   show (UnboundParameter name) = "unbound parameter " ++ renderName name
   show (PurposeOutsideUniverse (Call name arguments)) =
     "purpose outside the grounded universe: " ++ renderName name ++ " " ++ show arguments
-  show (UnmappedPath location path) =
-    renderLocation location ++ ": no prefix is given for the path " ++ Text.unpack (pathText path)
-  show (EmptyPath location path) =
-    renderLocation location ++ ": the path " ++ Text.unpack (pathText path) ++ " names no option under its prefix"
+  show (InvalidArgument err) = show err
+  show (EmptyPath location name) =
+    renderLocation location ++ ": @" ++ renderName name ++ " is the root, which is no option"
 
 instance Exception Error
 
@@ -306,7 +370,12 @@ ruleLocations :: Parsed -> [(Name, Location)]
 ruleLocations (Parsed rules) = [(name, location) | Rule location name _ _ <- rules]
 
 ruleLocation :: Validated -> Name -> Maybe Location
-ruleLocation (Validated rules) name = fmap (\(Rule location _ _ _) -> location) (Map.lookup name rules)
+ruleLocation (Validated rules _) name = fmap (\(Rule location _ _ _) -> location) (Map.lookup name rules)
+
+-- | The named arguments that a rule and its callees need, whether or not a
+-- query reaches it.
+ruleRequired :: Validated -> Name -> Map.Map Name ArgumentKind
+ruleRequired (Validated _ needs) name = maybe Map.empty (Map.map fst) (Map.lookup name needs)
 
 parseName :: Text -> Either ParseError Name
 parseName = parseText "name" nameParser
@@ -315,21 +384,31 @@ parsePath :: Text -> Either ParseError Path
 parsePath = parseText "path" pathParser
 
 parseCall :: Text -> Either ParseError (Call Value)
-parseCall = parseText "call" (groundParser (callParser exprParser))
+parseCall = parseText "call" (callParser exprParser >>= traverse literalValue)
 
 -- | A fact about a concrete option path, in which a string literal can spell a
 -- component, as in @users."first.last".enable = true@. An unsafe block is no
 -- such fact: its identity is its place in a source, so take it from a 'Node'.
 parseFact :: Text -> Either ParseError (Fact Value)
-parseFact = parseText "fact" (groundParser (factParser (pathOf (segmentParser <|> quoted))))
+parseFact = parseText "fact" $ do
+  Setting operator path value <- settingParser (pathOf (segmentParser <|> quoted))
+  settingFact operator path <$> literalValue value
   where
     quoted = Text.pack <$> stringLiteral
 
 parseText :: String -> Parser a -> Text -> Either ParseError a
 parseText label parser = either (Left . ParseError) Right . P.parse (P.spaces *> parser <* P.eof) label . Text.unpack
 
-groundParser :: Traversable t => Parser (t Expr) -> Parser (t Value)
-groundParser parser = parser >>= traverse (either (fail . show) pure . resolve Map.empty)
+settingFact :: Operator -> Path -> a -> Fact a
+settingFact Equals = Assign
+settingFact Includes = Member
+
+-- | A value outside every rule, where no parameter or argument is in scope.
+literalValue :: Expr -> Parser Value
+literalValue (Constant value) = pure value
+literalValue (Sequence items) = List <$> traverse literalValue items
+literalValue (Parameter name) = fail (show (UnboundParameter name))
+literalValue (Reference _ name) = fail ("@" ++ renderName name ++ " has a value only inside a rule")
 
 lexeme :: Parser a -> Parser a
 lexeme parser = parser <* P.spaces
@@ -355,6 +434,17 @@ pathParser = pathOf segmentParser
 pathOf :: Parser Text -> Parser Path
 pathOf segment = Path <$> ((:|) <$> segment <*> P.many (symbol "." *> segment))
 
+-- | The place and name of @\@name@.
+referenceParser :: Parser (Location, Name)
+referenceParser = do
+  location <- positionLocation <$> P.getPosition
+  name <- P.char '@' *> nameParser
+  pure (location, name)
+
+targetParser :: Parser (Target Path)
+targetParser = (uncurry Under <$> referenceParser <*> P.many (symbol "." *> segmentParser))
+  <|> (Literal <$> pathParser)
+
 parens :: Parser a -> Parser a
 parens = P.between (symbol "(") (symbol ")")
 
@@ -371,6 +461,7 @@ exprParser :: Parser Expr
 exprParser = (Constant . Text <$> stringLiteral)
   <|> (Constant . Number <$> integer)
   <|> (Sequence <$> P.between (symbol "[") (symbol "]") (P.sepBy exprParser (symbol ",")))
+  <|> (uncurry Reference <$> referenceParser)
   <|> named
   where
     integer = lexeme $ do
@@ -388,31 +479,36 @@ exprParser = (Constant . Text <$> stringLiteral)
         ("pkgs", _) -> pure (Constant (Package path))
         _ -> fail "a value path must start with pkgs."
 
--- | The facts with a value. Their option paths use the given parser.
-factParser :: Parser Path -> Parser (Fact Expr)
-factParser path = fieldFact <|> memberFact
+-- | Option paths use the given parser.
+settingParser :: Parser path -> Parser (Setting path)
+settingParser path = fieldSetting <|> memberSetting
   where
-    fieldFact = do
-      (field, operation) <- P.try $
-        (,) <$> path <*> ((Assign <$ symbol "=") <|> (Member <$ keyword "has"))
-      operation field <$> exprParser
+    fieldSetting = do
+      (field, operator) <- P.try $
+        (,) <$> path <*> ((Equals <$ symbol "=") <|> (Includes <$ keyword "has"))
+      Setting operator field <$> exprParser
 
-    memberFact = do
+    memberSetting = do
       value <- P.try (exprParser <* keyword "in")
       field <- path
-      pure (Member field value)
+      pure (Setting Includes field value)
 
--- | @unsafe@ or @prefix.unsafe@, then a fenced block. A path that ends in
--- @unsafe@ still names an option when an operator follows it.
-unsafeParser :: Parser (Fact a)
+-- | @unsafe@ or @prefix.unsafe@, optional arguments, then a fenced block. A path
+-- that ends in @unsafe@ still names an option when an operator follows it.
+unsafeParser :: Parser Clause
 unsafeParser = do
   destination <- P.try $ do
-    Path segments <- pathParser
-    unless (NonEmpty.last segments == "unsafe") P.parserZero
+    target <- targetParser
+    found <- maybe P.parserZero pure (unsafeDestination target)
     P.notFollowedBy (void (symbol "=") <|> keyword "has" <|> keyword "in")
-    pure (NonEmpty.init segments)
+    pure found
+  arguments <- argsParser exprParser
   location <- positionLocation <$> P.getPosition
-  Unsafe . UnsafeModule location destination <$> lexeme (fenceParser (locationLine location))
+  Embed location destination arguments <$> lexeme (fenceParser (locationLine location))
+  where
+    unsafeDestination (Literal (Path segments)) = Literal <$> beforeUnsafe segments
+    unsafeDestination (Under location name rest) = Under location name <$> (NonEmpty.nonEmpty rest >>= beforeUnsafe)
+    beforeUnsafe segments = NonEmpty.init segments <$ guard (NonEmpty.last segments == "unsafe")
 
 -- | The text between the fence lines, unchanged. As in Markdown, the closing
 -- fence is at least as long as the opening one. It ends the block only if the
@@ -448,16 +544,16 @@ ruleParser = do
   clauses <- P.between (symbol "{") (symbol "}") (P.sepEndBy clause (symbol ","))
   pure (Rule location name parameters clauses)
   where
-    clause = (Assert <$> (unsafeParser <|> factParser pathParser))
+    clause = unsafeParser
+      <|> (Assert <$> settingParser targetParser)
       <|> (Invoke <$> callParser exprParser)
 
 validate :: Parsed -> Either ValidationError Validated
 validate (Parsed declarations) = do
   checkUnique DuplicateRule [name | Rule _ name _ _ <- declarations]
   traverse_ checkRule declarations
-  traverse_ checkCycle $ stronglyConnComp
-    [(name, name, [callee | Invoke (Call callee _) <- body]) | Rule _ name _ body <- declarations]
-  pure (Validated rules)
+  Validated rules <$> foldM infer Map.empty (stronglyConnComp
+    [(rule, name, [callee | Invoke (Call callee _) <- body]) | rule@(Rule _ name _ body) <- declarations])
   where
     rules = Map.fromList [(name, rule) | rule@(Rule _ name _ _) <- declarations]
 
@@ -472,19 +568,48 @@ validate (Parsed declarations) = do
         Left (ReservedParameter name parameter)
 
     checkClause name parameters clause = do
-      traverse_ checkValue clause
+      traverse_ checkValue (clauseValues clause)
       case clause of
         Invoke call -> either (Left . InvalidRule name) (const (Right ())) (findRule rules call)
-        Assert _ -> pure ()
+        _ -> pure ()
       where
         checkValue (Constant _) = pure ()
+        checkValue (Reference _ _) = pure ()
         checkValue (Sequence items) = traverse_ checkValue items
         checkValue (Parameter parameter) =
           unless (Set.member parameter parameters) $
             Left (InvalidRule name (UnboundParameter parameter))
 
-    checkCycle (AcyclicSCC _) = pure ()
-    checkCycle (CyclicSCC names) = Left (RuleCycle names)
+    -- Callees come before their callers.
+    infer _ (CyclicSCC cycled) = Left (RuleCycle [name | Rule _ name _ _ <- cycled])
+    infer known (AcyclicSCC (Rule _ name _ body)) = do
+      needs <- foldM (need name) Map.empty (concatMap (clauseNeeds known) body)
+      pure (Map.insert name needs known)
+
+    need name needs (key, use) = case Map.lookup key needs of
+      Nothing -> Right (Map.insert key use needs)
+      Just found
+        | fst found == fst use -> Right needs
+        | otherwise -> Left (MixedArgument name key found use)
+
+clauseValues :: Clause -> [Expr]
+clauseValues (Invoke (Call _ arguments)) = arguments
+clauseValues (Assert (Setting _ _ value)) = [value]
+clauseValues (Embed _ _ arguments _) = arguments
+
+-- | The named arguments that a clause needs, given the needs of its callees.
+clauseNeeds :: Map.Map Name Needs -> Clause -> [(Name, (ArgumentKind, Location))]
+clauseNeeds known clause = outer ++ concatMap valueNeeds (clauseValues clause)
+  where
+    outer = case clause of
+      Invoke (Call callee _) -> Map.toAscList (Map.findWithDefault Map.empty callee known)
+      Assert (Setting _ target _) -> targetNeeds target
+      Embed _ target _ _ -> targetNeeds target
+    targetNeeds (Literal _) = []
+    targetNeeds (Under location name _) = [(name, (PathKind, location))]
+    valueNeeds (Reference location name) = [(name, (ValueKind, location))]
+    valueNeeds (Sequence items) = concatMap valueNeeds items
+    valueNeeds _ = []
 
 checkUnique :: Ord a => (a -> e) -> [a] -> Either e ()
 checkUnique duplicate = go Set.empty
@@ -502,70 +627,80 @@ findRule rules (Call name arguments) =
       | length parameters == length arguments -> Right rule
       | otherwise -> Left (ArityMismatch name (length parameters) (length arguments))
 
-resolve :: Map.Map Name Value -> Expr -> Either Error Value
-resolve _ (Constant value) = Right value
-resolve bindings (Sequence items) = List <$> traverse (resolve bindings) items
-resolve bindings (Parameter name) =
-  maybe (Left (UnboundParameter name)) Right (Map.lookup name bindings)
-
--- | Where the first component of each declared option path leads.
-data Prefixes = Identity | Prefixes (Map.Map Name [Text])
-  deriving (Eq, Show)
-
--- | Replaces the first component of every path. A path whose first component
--- has no entry is an error. A bare @unsafe@ has no component to replace.
-prefixes :: Map.Map Name [Text] -> Prefixes
-prefixes = Prefixes
-
--- | 'instantiateWith' with declared paths taken as concrete.
+-- | 'instantiateWith' without named arguments.
 instantiate :: Validated -> Query -> Either Error Grounded
-instantiate = instantiateWith Identity
+instantiate = instantiateWith Map.empty
 
--- | Grounds the query. Only rules that it reaches have their paths replaced.
--- The paths in 'queryHave' are already concrete.
-instantiateWith :: Prefixes -> Validated -> Query -> Either Error Grounded
-instantiateWith mapping (Validated rules) query = do
+-- | Grounds the query. Every rule sees the same named arguments, and only rules
+-- that the query reaches need theirs. The paths in 'queryHave' are concrete.
+instantiateWith :: Arguments -> Validated -> Query -> Either Error Grounded
+instantiateWith arguments rules query = do
   graph <- foldM visit Map.empty (queryRoots query ++ queryCandidates query)
   pure (Grounded (Purposes (Set.fromList (queryRoots query))) graph)
   where
-    visit graph call = fst <$> expand mapping rules graph call
+    visit graph call = fst <$> expand arguments rules [] graph call
 
-expand :: Prefixes -> Rules -> Graph -> Call Value -> Either Error (Graph, Requirements)
-expand mapping rules graph call@(Call _ arguments) =
+-- | The callers are the names from the nearest one out to the root.
+expand :: Arguments -> Validated -> [Name] -> Graph -> Call Value -> Either Error (Graph, Requirements)
+expand arguments validated@(Validated rules _) callers graph call@(Call name values) =
   case Map.lookup call graph of
     Just node -> pure (graph, nodeLeaves node)
     Nothing -> do
-      Rule location _ parameters body <- findRule rules call
-      let bindings = Map.fromList (zip parameters arguments)
-      clauses <- traverse (traverse (resolve bindings)) body
-      placed <- traverse (place mapping location) [fact | Assert fact <- clauses]
-      let children = nubOrd [child | Invoke child <- clauses]
-          facts = foldMap requirement placed
+      Rule _ _ parameters body <- findRule rules call
+      let scope = Scope arguments (Map.fromList (zip parameters values)) misused
+      resolved <- traverse (resolveClause scope) body
+      let children = nubOrd [child | Left child <- resolved]
+          facts = foldMap requirement [fact | Right fact <- resolved]
       (subgraph, leaves) <- foldM expandChild (graph, facts) children
       let node = Node children facts leaves
       pure (Map.insert call node subgraph, leaves)
   where
     expandChild (visited, leaves) child = do
-      (visited', childLeaves) <- expand mapping rules visited child
+      (visited', childLeaves) <- expand arguments validated (name : callers) visited child
       pure (visited', leaves <> childLeaves)
 
--- | Makes the option path of a fact from the rule at the location concrete.
-place :: Prefixes -> Location -> Fact a -> Either Error (Fact a)
-place Identity _ fact = Right fact
-place (Prefixes mapping) location fact = case fact of
-  Assign path value -> (`Assign` value) <$> option path
-  Member path value -> (`Member` value) <$> option path
-  Unsafe block -> case unsafePath block of
-    [] -> Right fact
-    first : rest -> do
-      path <- replace (unsafeLocation block) (Path (first :| rest ++ ["unsafe"])) first rest
-      Right (Unsafe block { unsafePath = path })
+    calls = NonEmpty.reverse (name :| callers)
+    misused kind given location key = InvalidArgument $
+      ArgumentError key kind given location calls (ruleRequired validated (NonEmpty.head calls))
+
+-- | What the names in one concrete call stand for, and how to report an
+-- argument that does not have the expected kind.
+data Scope = Scope
+  { scopeArguments :: Arguments
+  , scopeParameters :: Map.Map Name Value
+  , scopeMisused :: ArgumentKind -> Maybe ArgumentKind -> Location -> Name -> Error
+  }
+
+resolveClause :: Scope -> Clause -> Either Error (Either (Call Value) (Fact Value))
+resolveClause scope clause = case clause of
+  Invoke call -> Left <$> traverse (resolve scope) call
+  Assert (Setting operator target value) ->
+    Right <$> (settingFact operator <$> option target <*> resolve scope value)
+  Embed location target values code -> do
+    path <- destination target
+    concrete <- traverse (resolve scope) values
+    pure (Right (Unsafe (UnsafeModule location path concrete code)))
   where
-    option path@(Path (first :| rest)) =
-      replace location path first rest
-        >>= maybe (Left (EmptyPath location path)) (Right . Path) . NonEmpty.nonEmpty
-    replace at path first rest =
-      maybe (Left (UnmappedPath at path)) (Right . (++ rest)) (Map.lookup (Name first) mapping)
+    option (Literal path) = Right path
+    option (Under location name rest) = do
+      path <- extend location name rest
+      maybe (Left (EmptyPath location name)) (Right . Path) (NonEmpty.nonEmpty path)
+    destination (Literal path) = Right path
+    destination (Under location name rest) = extend location name rest
+    extend location name rest = case Map.lookup name (scopeArguments scope) of
+      Just (PathArgument path) -> Right (path ++ rest)
+      Just (ValueArgument _) -> Left (scopeMisused scope PathKind (Just ValueKind) location name)
+      Nothing -> Left (scopeMisused scope PathKind Nothing location name)
+
+resolve :: Scope -> Expr -> Either Error Value
+resolve _ (Constant value) = Right value
+resolve scope (Sequence items) = List <$> traverse (resolve scope) items
+resolve scope (Parameter name) =
+  maybe (Left (UnboundParameter name)) Right (Map.lookup name (scopeParameters scope))
+resolve scope (Reference location name) = case Map.lookup name (scopeArguments scope) of
+  Just (ValueArgument value) -> Right value
+  Just (PathArgument _) -> Left (scopeMisused scope ValueKind (Just PathKind) location name)
+  Nothing -> Left (scopeMisused scope ValueKind Nothing location name)
 
 -- | Select calls in this grounded graph for a forward lookup.
 selectPurposes :: Grounded -> [Call Value] -> Either Error Purposes

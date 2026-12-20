@@ -3,13 +3,13 @@
 { compile }:
 let
   forUser = name: {
-    system = [ ];
-    account = [
+    user = name;
+    account.path = [
       "users"
       "users"
       name
     ];
-    hm = [
+    hm.path = [
       "home-manager"
       "users"
       name
@@ -20,16 +20,22 @@ compile {
   from = [ ./users.dsl ];
   selections = [
     {
-      prefixes = forUser "alice";
+      args = forUser "alice";
       select = [
         "shell"
         "containers"
         "editor"
+        "git_identity"
+        "lingering"
       ];
     }
     {
-      prefixes = forUser "bob";
-      select = [ "shell" ];
+      args = forUser "bob";
+      select = [
+        "shell"
+        "git_identity"
+        "lingering"
+      ];
     }
   ];
 }

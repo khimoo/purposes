@@ -84,7 +84,6 @@ let
     }).config;
   passes = config: builtins.all (a: a.assertion) config.assertions;
 
-  # Without prefixes, paths stay as written.
   plan =
     select:
     compile {
@@ -191,18 +190,19 @@ let
     "users"
     name
   ];
-  prefixesOf = name: {
-    system = [ ];
-    account = [
+  argsOf = name: {
+    user = name;
+    system.path = [ ];
+    account.path = [
       "test"
       "accounts"
       name
     ];
-    hm = home name;
+    hm.path = home name;
   };
   as = name: select: {
     inherit select;
-    prefixes = prefixesOf name;
+    args = argsOf name;
   };
   mapped =
     selections:
@@ -232,7 +232,7 @@ let
       (as "carol" [ ''system_font("b")'' ])
     ]).module
   ];
-  # Two prefixes can lead to one option.
+  # A variable and a literal path can lead to one option.
   aliased = evaluate [
     (mapped [
       (as "alice" [ ''join("audio")'' ])
@@ -245,12 +245,46 @@ let
     (as "bob" [ "tools" ])
   ];
 
+  # Values distinguish uses of one block at one destination.
+  announced = mapped [
+    (as "alice" [
+      "announce_twice"
+      "badges"
+    ])
+    (as "bob" [ "announce" ])
+    (as "alice" [
+      "announce"
+      ''badge("b")''
+    ])
+  ];
+  announcedConfig = evaluate [ announced.module ];
+  labelled = evaluate [
+    (mapped [
+      (as "alice" [ "labels" ])
+      (as "bob" [ "labels" ])
+    ]).module
+  ];
+  # A value stays data, whatever it spells in Nix.
+  hostile = "\"; \${throw \"interpolated\"} ''\\";
+  quoted = compile {
+    from = [ ./mapped ];
+    select = [ "announce" ];
+    args.user = hostile;
+  };
+  withArgs =
+    args:
+    compile {
+      from = [ ./mapped ];
+      select = [ "announce" ];
+      inherit args;
+    };
+
   standalone =
     select:
     compile {
       from = [ ./mapped ];
       inherit select;
-      prefixes = prefixesOf "alice";
+      args = argsOf "alice";
       localRoot = home "alice";
     };
   alone = standalone [
@@ -444,6 +478,101 @@ assert rejected (compile {
   selections = [ ];
 });
 
+# One block at one destination applies once per distinct list of values. A file
+# that its code imports by path still applies once.
+assert
+  sorted announcedConfig.test.log == [
+    "announce alice"
+    "announce bob"
+    "common"
+  ];
+assert
+  map (u: u.args) (builtins.filter (u: u.path == [ ]) announced.unsafe) == [
+    [ "alice" ]
+    [ "bob" ]
+  ];
+# The report tells which variables each call needs, with those of its callees.
+assert
+  (lib.findFirst (n: n.call.name == "badges") null (builtins.head announced.plans).report.nodes).required
+  == {
+    hm = "Path";
+    user = "Value";
+  };
+# Values arrive in order, with their types, and before the module arguments.
+assert
+  sorted announcedConfig.home-manager.users.alice.test.log == [
+    ''a of ["alice",2] in alice''
+    ''b of ["alice",2] in alice''
+    "common"
+  ];
+assert
+  sorted (evaluate (map (u: u.module) (builtins.filter (u: u.path == [ ]) announced.unsafe))).test.log
+  == sorted announcedConfig.test.log;
+assert
+  sorted (evaluate [ quoted.module ]).test.log == [
+    "announce ${hostile}"
+    "common"
+  ];
+assert
+  sorted labelled.home-manager.users.alice.test.fonts == [
+    "alice"
+    "shared"
+  ];
+assert
+  sorted labelled.home-manager.users.bob.test.fonts == [
+    "bob"
+    "shared"
+  ];
+assert rejected (mapped [
+  (as "alice" [ "owner" ])
+  (as "bob" [ "owner" ])
+]);
+assert (evaluate [ (mapped [ (as "bob" [ "owner" ]) ]).module ]).test.fonts == [ "bob" ];
+assert rejected (mapped [ (as "alice" [ "package_argument" ]) ]);
+assert rejected (mapped [ (as "alice" [ "too_many" ]) ]);
+
+# Only plain values and paths can fill a variable.
+assert builtins.all
+  (
+    value:
+    rejected (withArgs {
+      user = "alice";
+      other = value;
+    })
+  )
+  [
+    null
+    1.5
+    ./mapped
+    pkgs.hello
+    "${pkgs.hello}"
+    (x: x)
+    { ref = "pkgs.hello"; }
+    [ { path = [ ]; } ]
+    [ "${pkgs.hello}" ]
+    { path = "test"; }
+    { path = [ "" ]; }
+    { path = [ 1 ]; }
+    {
+      path = [ ];
+      extra = true;
+    }
+  ];
+assert
+  !rejected (withArgs {
+    user = "alice";
+    other = [
+      1
+      true
+      [ "a" ]
+    ];
+  });
+assert rejected (compile {
+  from = [ ./mapped ];
+  selections = [ (as "alice" [ "announce" ]) ];
+  args.user = "bob";
+});
+
 # A standalone home applies what lies below localRoot and hands over the rest.
 assert aloneConfig.test.log == [ "home of alice" ];
 assert aloneConfig.test.fonts == [ "a" ];
@@ -469,6 +598,7 @@ assert builtins.all
     (compile {
       from = [ ./missing ];
       select = [ ];
+      args = throw "read the values of an empty selection";
     })
     (compile {
       from = [ ./missing ];
@@ -488,5 +618,20 @@ assert !((evaluate [ partlyEmpty.module ]).home-manager.users ? alice);
 
 assert builtins.elem (fact "member" [ "users" "users" "alice" "extraGroups" ] "podman") users.facts;
 assert builtins.elem (fact "set" (home "bob" ++ [ "programs" "zsh" "enable" ]) true) users.facts;
-assert map (u: u.path) users.unsafe == [ (home "alice") ];
+assert builtins.elem (fact "set" (home "bob" ++ [ "programs" "git" "settings" "user" "name" ]) "bob") users.facts;
+assert
+  map (u: { inherit (u) path args; }) users.unsafe == [
+    {
+      path = [ ];
+      args = [ "alice" ];
+    }
+    {
+      path = home "alice";
+      args = [ ];
+    }
+    {
+      path = [ ];
+      args = [ "bob" ];
+    }
+  ];
 pkgs.runCommand "purposes-backend" { } "touch $out"

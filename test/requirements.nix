@@ -24,14 +24,14 @@ let
       "tools"
       ''join("audio")''
     ];
-    prefixes = {
-      system = [ ];
-      account = [
+    args = {
+      system.path = [ ];
+      account.path = [
         "test"
         "accounts"
         "alice"
       ];
-      hm = [
+      hm.path = [
         "home-manager"
         "users"
         "alice"

@@ -5,6 +5,7 @@ module Main (main) where
 import Control.Exception (evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.List (isPrefixOf, permutations)
+import Data.List.NonEmpty (NonEmpty(..))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -20,7 +21,7 @@ main = do
   conflictReporting
   exactLists
   unsafeBlocks
-  optionPrefixes
+  namedArguments
   projects
   putStrLn "Library API verification passed"
 
@@ -237,7 +238,7 @@ unsafeBlocks = do
       forward = Galois.lower connection (rootPurposes grounded)
       have = foldMap requirement
       enable = Assign enabled (Boolean True)
-      block line path = UnsafeModule (Location "./dir//desk.dsl" line 10) path
+      block line path = UnsafeModule (Location "./dir//desk.dsl" line 10) path []
       bluetoothBlock = block 2 [] "  import ./bluetooth.nix\n"
       audioBlock = block 7 ["hm"] "import ./audio.nix\n"
       otherBlock = block 2 ["hm"] (unsafeCode bluetoothBlock)
@@ -281,32 +282,51 @@ unsafeBlocks = do
       , "desk <= { audio, bluetooth }"
       ]
 
-optionPrefixes :: IO ()
-optionPrefixes = do
-  validated <- right (parse "a <= { hm.p = [1] } b <= { home.p has 1 } c <= { x = 1 }") >>= right . validate
+namedArguments :: IO ()
+namedArguments = do
+  validated <- right (parse source) >>= right . validate
   a <- right (parseCall "a")
   b <- right (parseCall "b")
   c <- right (parseCall "c")
   hm <- right (parseName "hm")
   home <- right (parseName "home")
+  user <- right (parseName "user")
   x <- right (parseName "x")
-  xPath <- right (parsePath "x")
+  nameA <- right (parseName "a")
+  nameC <- right (parseName "c")
+  nameD <- right (parseName "d")
   exact <- right (parseFact "users.\"first.last\".p = [1]")
   dotted <- right (parseFact "users.first.last.p = [1]")
-  let user = ["users", "first.last"]
-      mapping = Map.fromList [(hm, user), (home, user)]
+  let path = PathArgument ["users", "first.last"]
+      arguments = Map.fromList [(hm, path), (home, path)]
       satisfied evidence = do
-        grounded <- right (instantiateWith (prefixes mapping) validated (Query [a] [b] mempty))
+        grounded <- right (instantiateWith arguments validated (Query [a] [b] mempty))
         pure (purposeCalls (Galois.upper (relation grounded) (requirement evidence)))
+      run given call = () <$ instantiateWith (Map.fromList given) validated (Query [call] [] mempty)
+      needs = Map.fromList [(user, ValueKind), (x, PathKind)]
+      failure kind given column name = InvalidArgument
+        (ArgumentError name kind given (Location "purposes" 4 column) (nameC :| [nameD]) needs)
   equal "segments keep a dotted component" [["users", "first.last", "p"]]
-    [pathSegments path | Assign path _ <- [exact]]
+    [pathSegments declared | Assign declared _ <- [exact]]
   equal "dotted text does not tell the paths apart" False (exact == dotted)
-  satisfied exact >>= equal "mapped paths meet concrete evidence" (Set.fromList [a, b])
+  satisfied exact >>= equal "resolved paths meet concrete evidence" (Set.fromList [a, b])
   satisfied dotted >>= equal "a different path is no evidence" Set.empty
-  expectError "a used path needs a prefix" (UnmappedPath (Location "purposes" 1 43) xPath)
-    (() <$ instantiateWith (prefixes mapping) validated (Query [c] [] mempty))
-  expectError "a path needs a component" (EmptyPath (Location "purposes" 1 43) xPath)
-    (() <$ instantiateWith (prefixes (Map.singleton x [])) validated (Query [c] [] mempty))
+
+  equal "needs are transitive" needs (ruleRequired validated nameC)
+  equal "a path needs a path argument" (Map.singleton hm PathKind) (ruleRequired validated nameA)
+  expectError "a missing argument" (failure PathKind Nothing 8 x) (run [] c)
+  expectError "a value for a path" (failure PathKind (Just ValueKind) 8 x) (run [(x, ValueArgument (Text "y"))] c)
+  expectError "a path for a value" (failure ValueKind (Just PathKind) 13 user)
+    (run [(x, path), (user, path)] c)
+  expectError "the root is no option" (EmptyPath (Location "purposes" 4 8) x)
+    (run [(x, PathArgument []), (user, ValueArgument (Number 1))] c)
+  where
+    source = Text.unlines
+      [ "a <= { @hm.p = [1] }"
+      , "b <= { @home.p has 1 }"
+      , "c <= { d }"
+      , "d <= { @x = @user }"
+      ]
 
 projects :: IO ()
 projects = do

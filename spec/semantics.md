@@ -17,8 +17,9 @@ sources, or reordering them changes nothing else.
 ## Grounding
 
 A concrete call is a rule name and a tuple of values. Validate names, arities,
-parameter bindings and acyclicity before expanding calls. Substitute arguments
-throughout each clause, including nested list elements. Let C be the finite
+parameter bindings, the kinds of named arguments and acyclicity before expanding calls. Substitute call
+arguments and named arguments throughout each clause, including nested list
+elements. Let C be the finite
 set of concrete calls reachable from the roots and candidates, including
 those starting calls. Candidates extend C without selecting additional roots.
 
@@ -33,18 +34,44 @@ their components are equal. A component can contain a dot, so the dotted
 spelling does not identify a path. A report gives `path`, the dotted spelling,
 and `segments`, the components.
 
-A prefix map is a finite map from names to sequences of components. It replaces
-the first component of each option path declared by a call in C, and keeps the
-rest. The destination of an `unsafe` clause is such a path, except that the
-empty destination of a bare `unsafe` stays empty. Without a prefix map, every
-path stays as declared. With one, a first component that has no entry is an
-error, and so is an exact assignment or a membership whose path becomes empty.
-Rules outside C need no entry.
+A declared path is either a literal, which is concrete as written, or starts
+with a named argument.
 
-Apply the map before building any requirement. The sections below therefore
-speak of concrete paths only, and two prefixes that lead to one option can
-conflict. Requirements given as evidence already use concrete paths. Values,
-including package references, are not option paths.
+## Named arguments
+
+A selection gives a finite map from names to arguments. An argument is one of
+two kinds. A Value is a boolean, an integer, a string or a list of these. A Path
+is a sequence of components, and the empty sequence is the root.
+
+`@name` refers to a named argument. Its position fixes the kind that it needs:
+
+- At the start of an option path or of the destination of an `unsafe` clause,
+  it needs a Path, which replaces `@name`. The remaining components follow it.
+  `@name` alone can be a whole option path.
+- In the value of an assignment or a membership, in a list, and in an argument
+  of a call or of `unsafe`, it needs a Value.
+
+A name without `@` in a value is a parameter of the rule, and an undeclared one
+is invalid. Parameters and named arguments are separate namespaces. Parameters
+are always values.
+
+The map is fixed for the whole selection. A call cannot change it for its
+callees. The roots, the candidates and the evidence are concrete and cannot
+refer to it.
+
+The needs of a rule are the needs of its own clauses and those of its callees.
+They follow from the program alone, so an implementation can report them for
+every rule. A rule that needs one name as both kinds is invalid, even if
+nothing calls it. Rules that do not call each other can disagree, but then one
+selection cannot reach both.
+
+Each call in C must find every argument that it needs, with the right kind.
+Rules outside C need none, and a map can have entries that nothing needs. An
+assignment or a membership whose path is the root is an error.
+
+Resolve all named arguments before building any requirement. The sections below
+therefore speak of concrete paths and values only, and two declared paths that
+lead to one option can conflict.
 
 ## Requirements
 
@@ -136,25 +163,29 @@ audio <= {
 The names before `unsafe` form the destination, the option path at which the
 module applies. A bare `unsafe` has the empty destination, the top level.
 
+Values can follow `unsafe` in parentheses, as in `@hm.unsafe(name, @user)`. The
+code is then a function in Nix, and a backend applies it to these values in
+order. The result is the module. `unsafe()` equals `unsafe`.
+
 The opening fence has three or more backticks, then `nix`, then the end of the
 line. The closing fence is the first later line that starts with at least as
 many backticks, after optional spaces or tabs, and then holds only blanks or
 continues with a comma or a closing brace. Code that contains such a line needs
 a longer fence. The code is the exact text between the two fence lines, with
 its indentation and its last line break. An implementation does not interpret
-it or substitute parameters in it. A block without a closing fence is invalid.
+it or substitute anything in it. A block without a closing fence is invalid.
 
-The clause adds to U the block (source, line, column, destination, code), where
-line and column locate the opening fence. The place determines the code, so two
-blocks are equal iff their places and concrete destinations agree. Several
-calls of one rule thus contribute one block, while equal code in two places
-gives two blocks. The algebra tracks which calls depend on a block, but not
-what it sets.
+The clause adds to U the block (source, line, column, destination, arguments,
+code), where line and column locate the opening fence. Destination and arguments
+are concrete. The place determines the code, so two blocks are equal iff their
+places, destinations and arguments agree. Several calls of one rule contribute
+one block if they agree on these, while equal code in two places gives two
+blocks. The algebra tracks which calls depend on a block, but not what it sets.
 
 A relative path in the code starts at the directory of the source. A backend
-must include each block once, as a module at its destination, and still check E
-and M on the final merged value. These checks catch an unsafe module that
-changes a value in E or M. The module remains trusted code. It can set options
+must apply each block to its arguments, include it once as a module at its
+destination, and still check E and M on the final merged value. These checks
+catch an unsafe module that changes a value in E or M. The module remains trusted code. It can set options
 outside E and M and act outside option values.
 
 ## Shared behavior
@@ -170,5 +201,5 @@ a single option p. A string term calls a rule. A one-key object specifies
 a set or member clause. Each case selects roots and expects an exact
 value, an unordered collection of members, or a conflict. Cases use boolean,
 string, small integer and list values. Package identity, validation of unused
-rules, reverse queries, prefix maps and unsafe blocks are outside this shared
-subset.
+rules, reverse queries, named arguments and unsafe blocks are outside this
+shared subset.

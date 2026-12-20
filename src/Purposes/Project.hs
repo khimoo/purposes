@@ -184,3 +184,4 @@ located parsed err = DefinitionError (sort (concatMap at (concerned err))) err
     concerned (ReservedParameter name _) = [name]
     concerned (InvalidRule name _) = [name]
     concerned (RuleCycle names) = names
+    concerned (MixedArgument name _ _ _) = [name]

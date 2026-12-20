@@ -1,11 +1,12 @@
 module Purposes.JSON
-  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation
+  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation, jsonRequired
   , Json(..), parseJson ) where
 
 import Control.Monad (unless, void, when)
 import Data.Bifunctor (first)
 import Data.Char (chr, digitToInt, ord)
 import Data.List (intercalate, nub)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -70,13 +71,14 @@ jsonFacts = jsonArray id . mapMaybe field . requirementFacts
 jsonSegments :: [Text] -> String
 jsonSegments = jsonArray (jsonString . Text.unpack)
 
--- | The unsafe blocks, ordered by the location of the opening fence and then by
--- the option path.
+-- | The unsafe blocks, ordered by the location of the opening fence, then by the
+-- option path and then by the arguments.
 jsonUnsafe :: Requirements -> String
 jsonUnsafe = jsonArray block . Set.toAscList . requirementUnsafe
   where
     block unsafe = jsonObject $ locationFields (unsafeLocation unsafe) ++
       [ ("path", jsonSegments (unsafePath unsafe))
+      , ("args", jsonArray jsonValue (unsafeArguments unsafe))
       , ("code", jsonString (Text.unpack (unsafeCode unsafe)))
       ]
 
@@ -92,6 +94,11 @@ jsonConflict conflict = jsonObject $
     literal (Package reference) = Text.unpack (pathText reference)
     literal (List items) = "[" ++ intercalate "," (map literal items) ++ "]"
     literal value = jsonValue value
+
+-- | The kind of each named argument, as in @{"hm":"Path","user":"Value"}@.
+jsonRequired :: Map.Map Name ArgumentKind -> String
+jsonRequired required = jsonObject
+  [(Text.unpack (nameText name), jsonString (show kind)) | (name, kind) <- Map.toAscList required]
 
 jsonLocation :: Location -> String
 jsonLocation = jsonObject . locationFields

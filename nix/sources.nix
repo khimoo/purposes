@@ -49,7 +49,7 @@ let
     };
 
   # Each fence has its own module file. Two users can import the same code
-  # without either user's destination being baked into that file.
+  # without either user's destination or values being baked into that file.
   generated = block: "${relative block.file}.${toString block.line}-${toString block.column}.nix";
   tree =
     root: blocks:
