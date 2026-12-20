@@ -1,1 +1,5 @@
-bluetooth <= { test.bluetooth = true, test.fonts has "a", unsafe("shared.nix") }
+bluetooth <= { test.bluetooth = true, test.fonts has "a",
+  unsafe ```nix
+  import ./shared.nix
+  ```
+}

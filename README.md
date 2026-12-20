@@ -11,18 +11,18 @@ from the remaining choices.
 If you already have a flake, keep its lock file and modules. Add
 `inputs.purposes.url = "github:khimoo/purposes";` and
 `inputs.purposes.inputs.nixpkgs.follows = "nixpkgs";` to your inputs.
-Include `purposes` in your outputs arguments. Add this entry to the
-`modules` list of your existing `nixosSystem`, using the package set of
-the machine running the compiler. For example, set
-`pkgs = nixpkgs.legacyPackages.x86_64-linux;` in the outputs scope when
-compiling on x86-64 Linux.
+In the `let` of your outputs, compile a plan. Pass the system of the machine
+that evaluates the flake, because that machine runs the compiler.
 
 ```nix
-(purposes.lib.module pkgs {
-  from = ./props;
+purposes = inputs.purposes.lib.forSystem "x86_64-linux";
+plan = purposes.compile {
+  from = [ ./props ];
   select = [ ];
-})
+};
 ```
+
+Then add `plan.module` to the `modules` list of your existing `nixosSystem`.
 
 If you only have `configuration.nix`, enable the Nix CLI and flakes, then
 start in a new directory outside your live configuration.
@@ -85,14 +85,13 @@ and Neovim together suffice for development. You decide whether that is a
 useful definition. To configure the machine, start on the left and follow
 the rule to find what to request.
 
-In your flake, use the compiler machine's `pkgs` and include the result in
-the target's NixOS modules.
+In your flake, select the purposes and add `plan.module` to the NixOS modules.
 
 ```nix
-(inputs.purposes.lib.module pkgs {
-  from = ./props;
+plan = purposes.compile {
+  from = [ ./props ];
   select = [ "development" "review" ];
-})
+};
 ```
 
 | Selected purposes | Packages requested by these rules |
@@ -149,6 +148,54 @@ selected, that implication disappears. The separate `satisfied` field
 lists the calls covered by what you supply with `--have`. The compiler never
 probes the running host.
 
+### Several selections, one system
+
+Alice and Bob can select the same purpose on one machine and mean different
+homes. A rule therefore writes `hm.programs.git.enable`, and each selection says
+where `hm` leads. Let `Bᵢ` be the map that replaces prefixes for selection `Pᵢ`.
+The requirement of the whole system is
+
+```text
+R = ⨆ᵢ Bᵢ(F(Pᵢ))
+```
+
+Renaming paths preserves joins, so the connection survives. Take pairs `(B, p)`
+of a map and a call as the purposes, and define `r(B, p) = B(r(p))`. The same
+`F` and `G` then work over these pairs. The compiler replaces prefixes before it
+compares anything. If two selections reach one option, their demands combine
+there, or conflict there. The theory needs no notion of a host or a user.
+
+A home that is managed apart from its system splits the same requirement.
+
+```text
+R = R_local ⊔ R_external
+```
+
+The home applies `R_local`. If the system publishes requirements `A`, the rest
+holds when `R_external ≤ A`.
+
+## What happens when
+
+Each stage uses only what earlier stages fixed.
+
+| Stage | What happens | Platform |
+| --- | --- | --- |
+| -1 | `forSystem system` provides the compiler | The machine that evaluates |
+| 0 | You declare sources, selections and prefixes | None |
+| 1 | The compiler expands rules, replaces prefixes, and reports facts and unsafe blocks | The machine that evaluates |
+| 2 | Nix combines the selections, and the module system merges modules, resolves `pkgs.*` and checks final values | The target |
+| 3 and 4 | Nix builds the system, then you activate it | The target |
+
+The compiler comes from the nixpkgs input of Purposes. The packages that your
+rules name come from the `pkgs` of the configuration that imports `plan.module`.
+An x86-64 desktop can thus compile the plan for an ARM server. Pass the
+desktop's system to `forSystem` and the server's to `nixosSystem`. An overlay on
+the target does not rebuild the compiler.
+
+Create the plan in the outputs scope and choose `select` there. A selection
+computed from the `config` of the system it configures makes evaluation
+circular.
+
 ## Who checks what
 
 You choose the roots and define what suffices for each one. The compiler
@@ -172,13 +219,6 @@ The language has no clause for a premise about the world, such as a connected
 display. Selecting a purpose is your statement that the machine can serve it.
 Neither the compiler nor the NixOS module checks that statement.
 
-The same separation works across users. For example,
-[flake_public](https://github.com/khimoo/flake_public/blob/7e2e72970b1a167af53bb0cc424b368d1012247f/lib/configurations.nix)
-compiles a plan per user. It combines machine requirements for NixOS and
-keeps each user's Home Manager requirements separate. The prefixes
-`nixos.` and `home.` are conventions of that repository. The DSL only needs
-to know how to combine requirements within a plan.
-
 The [mathematical specification](spec/semantics.md) defines requirements, conflicts and the Galois connection. Run `nix flake check` to run the library tests, the CLI tests, the [shared cases](spec/cases.json), and the Nix backend tests.
 
 ## Build and run
@@ -192,66 +232,104 @@ cabal run purposes -- --props test/props --props test/extra.dsl extra audio
 cabal exec -- runghc -package=purposes examples/Library.hs
 ```
 
-The CLI reads its sources from repeatable `--props PATH` options. `PATH` is a DSL file or a directory, as described in [Split rules across files](#split-rules-across-files). `--source NAME FILE` reads `FILE` as the source named `NAME`, so the report and its unsafe files use `NAME` as the path. Without `--props` or `--source`, the first argument is the `PATH`.
+The CLI reads its sources from repeatable `--props PATH` options. `PATH` is a DSL file or a directory, as described in [Split rules across files](#split-rules-across-files). `--source NAME FILE` reads `FILE` as the source named `NAME`, and the report uses `NAME` unchanged. Without `--props` or `--source`, the first argument is the `PATH`.
 
-The other arguments are repeatable roots, `--candidate CALL`, and `--have FACT`. Supply at least one root or candidate. The CLI writes a JSON report with the sources, the forward requirements, satisfied calls, closure, interior, assignment conflicts, and grounded nodes. Each node reports the location of its rule as `file`, `line` and `column`, its direct calls, its direct requirements, and its transitive requirements. Each set of requirements is an object with two lists, `facts` and `unsafe`.
+`--prefixes JSON` maps each prefix to a list of path components, such as `{"system":[],"hm":["home-manager","users","alice"]}`. See [Choose where paths lead](#choose-where-paths-lead).
+
+The other arguments are repeatable roots, `--candidate CALL`, and `--have FACT`. The paths in `--have` are concrete, so prefixes do not apply to them. Quote a component that is not a DSL name, as in `users."first.last".enable = true`. Supply at least one root or candidate. The CLI writes a JSON report with the sources, the forward requirements, satisfied calls, closure, interior, assignment conflicts, and grounded nodes. Each node reports the location of its rule as `file`, `line` and `column`, its direct calls, its direct requirements, and its transitive requirements. Each set of requirements is an object with two lists, `facts` and `unsafe`. A fact gives its option path twice: `path` with dots, and `segments` as a list. An unsafe block gives its `file`, `line`, `column`, `path` and `code`.
 
 ## Declare purposes
 
-Use `name(parameters) <= { clauses }` to define a rule. You can omit empty parentheses. Separate clauses with commas and use whitespace between tokens. A clause can call another rule, assign a value with `path = value`, require a member with `path has value` or `value in path`, or name a manual module with `unsafe("file.nix")`. Values include strings, integers with an optional minus sign, booleans, symbolic `pkgs.*` references, finite lists, and rule parameters. Write a list as `[value, ...]`. A list can hold any value, including parameters, `[]`, and other lists, as in `fonts.monospace = [font, "Noto Sans Mono"]`. Lists have no operations. See [purposes.dsl](examples/purposes.dsl) for a complete example.
+Use `name(parameters) <= { clauses }` to define a rule. You can omit empty parentheses. Separate clauses with commas and use whitespace between tokens. A clause can call another rule, assign a value with `path = value`, require a member with `path has value` or `value in path`, or hold a Nix module in an [`unsafe` block](#write-a-nix-module-in-a-rule). Values include strings, integers with an optional minus sign, booleans, symbolic `pkgs.*` references, finite lists, and rule parameters. Write a list as `[value, ...]`. A list can hold any value, including parameters, `[]`, and other lists, as in `fonts.monospace = [font, "Noto Sans Mono"]`. Lists have no operations. See [purposes.dsl](examples/purposes.dsl) for a complete example.
 
-`path = [a, b]` requires exactly that list: order and multiplicity matter. Membership requirements accumulate in a set and look only at top-level elements. An exact list satisfies a membership of each element it contains, so `p = [1, 2]` satisfies `p has 2`, and reports omit a membership that the list at the same path already contains. Assignments to the same path form a conflict when they require distinct values. An assignment also conflicts with a membership whose value it does not contain, including a scalar assignment. In the JSON report such a conflict lists those values under `missing`. To satisfy a purpose that requires an unsafe file, supply the file explicitly in `--have` or in the typed query's requirements.
+`path = [a, b]` requires exactly that list: order and multiplicity matter. Membership requirements accumulate in a set and look only at top-level elements. An exact list satisfies a membership of each element it contains, so `p = [1, 2]` satisfies `p has 2`, and reports omit a membership that the list at the same path already contains. Assignments to the same path form a conflict when they require distinct values. An assignment also conflicts with a membership whose value it does not contain, including a scalar assignment. In the JSON report such a conflict lists those values under `missing`.
 
 ## Split rules across files
 
-The rules of all sources form one namespace. A rule can call a rule in any other file. There is no import syntax, and directories carry no meaning, except that each unsafe file lies beside the DSL file that names it.
+The rules of all sources form one namespace. A rule can call a rule in any other file. There is no import syntax, and directories carry no meaning, except that a relative path in an unsafe block starts at the directory of its DSL file.
 
-A path given as a source is read whatever its name. A directory contributes every `.dsl` file below it, at any depth. The loaders skip entries whose names start with `.` and follow no symbolic link. A link given as a path, or a link whose name ends in `.dsl`, stops loading. Other links in a directory are ignored, including links to directories.
+A directory contributes every `.dsl` file below it, at any depth. Entries whose names start with `.` are skipped, and no symbolic link is followed. The CLI reads a file given as a path whatever its name. It rejects a link given as a path or named `*.dsl`, and ignores other links in a directory. The Nix API also takes files that are not DSL, as described in [Choose the source files](#choose-the-source-files).
 
 The loaders sort the sources by normalized path, and a file listed twice counts once. The order of the paths does not change the result. Every source must parse and validate, but a rule that no selected call reaches adds no requirement.
 
 Two definitions of one name are an error. The error names each definition as `file:line:column`. Syntax errors and other rule errors also name their location.
 
-## Mark manual modules
+## Choose where paths lead
 
-`unsafe("bluetooth.nix")` marks a requirement that a manually written module fulfills. The module is the file `bluetooth.nix` in the directory of the DSL file whose rule names it. The compiler never reads that file. The report lists the entry file under `unsafe`. Review it and any code it imports.
+Without prefixes, an option path stays as you wrote it. With `prefixes`, the first component of every path is a name that you define, and the compiler replaces it.
 
-```text
-bluetooth <= {
-  hardware.bluetooth.enable = true,
-  unsafe("bluetooth.nix")
-}
+```nix
+prefixes = {
+  system = [ ];
+  account = [ "users" "users" "alice" ];
+  hm = [ "home-manager" "users" "alice" ];
+};
 ```
 
-The argument must be a string literal file name that ends in `.nix`. It cannot be a parameter or contain a directory. It starts with an ASCII letter, digit or `_` and contains only ASCII letters, digits, `.`, `_` and `-`. Rules cannot be named `unsafe`.
+| In the DSL | Concrete option |
+| --- | --- |
+| `system.services.pipewire.enable` | `services.pipewire.enable` |
+| `account.extraGroups` | `users.users.alice.extraGroups` |
+| `hm.programs.git.enable` | `home-manager.users.alice.programs.git.enable` |
 
-The report spells each unsafe file as the directory of its DSL file, a slash, and the name. The directory comes from the path you gave, so `--props props` gives `props/net/bluetooth.nix`, and `--props /etc/props` gives `/etc/props/net/bluetooth.nix`. A source path without a directory, such as `purposes.dsl`, gives the bare name `bluetooth.nix`. Text given to the library's `parse` also gives bare names.
+The names have no built-in meaning. If you give `prefixes`, a path with an unknown first component is an error at the rule that contains it. Rules that no selected call reaches need no entry. Values, including `pkgs.*`, are not paths and stay as they are.
 
-Files with the same name in two directories are two files. A file that several rules or several DSL files in one directory name appears once. Unsafe files never conflict.
+## Write a Nix module in a rule
 
-To supply an unsafe file in a reverse query, name it as the report spells it, for example `--have 'unsafe("props/net/bluetooth.nix")'`. This affects only `satisfied` and `interior`. It does not check the file.
+An `unsafe` clause holds a Nix module between code fences. Any expression that NixOS accepts as a module works, with the usual arguments.
+
+````text
+editor <= {
+  hm.programs.neovim.enable = true,
+  hm.unsafe ```nix
+    { pkgs, ... }:
+    {
+      programs.neovim.plugins = [ pkgs.vimPlugins.telescope-nvim ];
+    }
+  ```
+}
+````
+
+The path before `unsafe` says where the module applies, here in a user's home. A bare `unsafe` applies at the top level, with or without prefixes. The option there must accept a module.
+
+To keep a longer module in its own file, import it. The path starts at the directory of the DSL file.
+
+````text
+audio <= {
+  unsafe ```nix
+    import ./audio.nix
+  ```
+}
+````
+
+The opening fence has at least three backticks, then `nix`, and ends its line. The closing fence stands on a line of its own with at least as many backticks. A comma or a closing brace may follow it. If the code contains such a line, use a longer fence.
+
+The compiler passes the code on without reading it, so DSL parameters have no effect inside. Rules that share a call share its blocks, and each block applies once per destination. Two blocks are separate even if their code is equal. If both import the same file, its definitions apply twice. To share a module, put it in one rule and call that rule.
+
+Unsafe blocks never conflict. `--have` cannot supply one, so a call that needs a block never appears in `satisfied` on the command line.
 
 ## Use the library
 
 ```haskell
-parse       :: Text -> Either ParseError Parsed
-parseSource :: FilePath -> Text -> Either ParseError Parsed
-validate    :: Parsed -> Either ValidationError Validated
-instantiate :: Validated -> Query -> Either Error Grounded
-relation    :: Grounded -> Connection Purposes Requirements
+parse           :: Text -> Either ParseError Parsed
+parseSource     :: FilePath -> Text -> Either ParseError Parsed
+validate        :: Parsed -> Either ValidationError Validated
+instantiate     :: Validated -> Query -> Either Error Grounded
+instantiateWith :: Prefixes -> Validated -> Query -> Either Error Grounded
+relation        :: Grounded -> Connection Purposes Requirements
 ```
 
-`parseSource` parses the text of the source at a path. Its rules carry locations in that source, and its unsafe files lie in the directory of that path. Combine the results of several sources with `(<>)` before `validate`. `ruleLocations` lists every definition with its `Location`, in declaration order. `ruleLocation` finds the location of a validated rule. `renderLocation` formats a location as `file:line:column`. `ruleNames` lists the rules a parsed source declares, in declaration order.
+`parseSource` parses the text of the source at a path. Its rules and unsafe blocks carry locations in that source. Combine the results of several sources with `(<>)` before `validate`. `ruleLocations` lists every definition with its `Location`, in declaration order. `ruleLocation` finds the location of a validated rule. `renderLocation` formats a location as `file:line:column`. `ruleNames` lists the rules a parsed source declares, in declaration order.
 
-Use `parseName` and `parsePath` to construct names and paths. Build ground calls with `Call` and values such as `Number` or `Package`. Use `requirement` to build requirements from `Assign`, `Member`, or `Unsafe`. `Unsafe` takes an `UnsafeFile` from `parseUnsafeFile "props/net/bluetooth.nix"`, which accepts the spelling of a report. `unsafeFileText` returns that spelling, `unsafeFileDirectory` the directory, and `unsafeFileName` the name. Combine requirements with `(<>)` and use `mempty` for an empty set. `parseCall` and `parseFact` accept ground DSL expressions. [Library.hs](examples/Library.hs) runs the pipeline with a typed query.
+Use `parseName` and `parsePath` to construct names and paths. Build ground calls with `Call` and values such as `Number` or `Package`. `pathSegments` returns the components of a path, and `pathText` joins them with dots. Use `requirement` to build requirements from `Assign`, `Member`, or `Unsafe`. `Unsafe` takes an `UnsafeModule` with the fields `unsafeLocation`, `unsafePath` and `unsafeCode`. Combine requirements with `(<>)` and use `mempty` for an empty set. `parseCall` and `parseFact` accept ground DSL expressions. [Library.hs](examples/Library.hs) runs the pipeline with a typed query.
 
-Instantiating a query checks each root and candidate, then expands their dependencies. `groundedNodes` provides the resulting graph.
+`instantiateWith` replaces prefixes first. Build its map with `prefixes`. Instantiating a query checks each root and candidate, then expands their dependencies. `groundedNodes` provides the resulting graph.
 
 - `lower connection (rootPurposes grounded)` collects the roots' requirements.
 - `upper connection (queryHave query)` finds calls whose requirements are all present.
 - `closure` finds all calls satisfied by a selection's requirements. `interior` collects the requirements of all calls satisfied by a given set of requirements.
 
-Use `selectPurposes` to check a custom set of calls against the grounded graph. `lower` raises `PurposeOutsideUniverse` if the selection contains a call outside that relation's graph. Use `purposeCalls`, `requirementFacts`, `requirementUnsafe`, and `conflicts` to read results. Apply `requirementUnsafe` to `nodeFacts` for the files a call names directly and to `nodeLeaves` for the files it needs transitively. `conflictDetails` also gives each conflict's missing members.
+Use `selectPurposes` to check a custom set of calls against the grounded graph. `lower` raises `PurposeOutsideUniverse` if the selection contains a call outside that relation's graph. Use `purposeCalls`, `requirementFacts`, `requirementUnsafe`, and `conflicts` to read results. Apply `requirementUnsafe` to `nodeFacts` for the blocks a call holds directly and to `nodeLeaves` for the blocks it needs transitively. `conflictDetails` also gives each conflict's missing members.
 
 The `Purposes.Project` module loads many sources into one namespace.
 
@@ -268,15 +346,15 @@ loadProject    :: [Source] -> Either ProjectError Project
 
 The `Galois` module also exposes the generic finite relation operations.
 
-## Use a Nix module
+## Use the Nix API
 
-Add `inputs.purposes.url = "github:khimoo/purposes";` to your flake. The compiler and Nix backend ship together. This repository defines the DSL, its semantics and the compiler report format.
+Add `inputs.purposes.url = "github:khimoo/purposes";` to your flake. The compiler and the Nix backend ship together.
 
-Put DSL files, and the manual modules that they name, in a directory such as `props`.
+Put DSL files, and the modules that they import, in a directory such as `props`.
 
 ```text
 flake.nix
-hosts/desktop/default.nix
+configuration.nix
 props/
   network/access.dsl
   audio/audio.dsl
@@ -292,67 +370,107 @@ access(port) <= {
 }
 ```
 
-Use the package set for the machine running the compiler. Add the resulting module to the target system.
+Compile a plan in the outputs scope and add its module to the system.
 
 ```nix
 let
-  plan = inputs.purposes.lib.compile {
-    inherit pkgs;
-    props = [ ../../props ];
-    purposes = [ "access(22)" "audio" ];
+  purposes = inputs.purposes.lib.forSystem "x86_64-linux";
+  plan = purposes.compile {
+    from = [ ./props ];
+    select = [ "access(22)" "audio" ];
   };
-in {
-  imports = [ plan.module ];
+in
+nixpkgs.lib.nixosSystem {
+  system = "aarch64-linux";
+  modules = [ ./configuration.nix plan.module ];
 }
 ```
 
-`props` lists paths, as for `--props`. A single path also works. Each entry must be a Nix path, not a string. `purposes` lists the calls to select, in DSL syntax.
+`compile` takes these arguments.
 
-Pass `pkgs` from the flake's outputs scope. Reading the report uses import from derivation during evaluation. A conflict among the selected calls stops evaluation, and the message names each contributing rule's location. The module resolves package references with the target package set and checks the merged option values through assertions. An empty `purposes` or `roots` list returns an empty report and module.
+| Argument | Meaning |
+| --- | --- |
+| `from` | Nix paths of DSL files, other files, and directories |
+| `select` | The calls to select, in DSL syntax |
+| `prefixes` | Optional map from prefixes to option paths, for `select` |
+| `selections` | A list of `{ select; prefixes; }`, instead of `select` and `prefixes` |
+| `localRoot` | Optional option path of the only part that this configuration applies |
 
-Each unsafe file is the file beside the DSL file that names it. `plan.unsafe` lists the paths of the selected modules, and `plan.module` imports each of them once, from its original path. Relative imports inside a module work as in any other Nix file. Evaluation stops if a selected module does not exist or is not a regular file, such as a symbolic link. In a flake, Git must track the file. `plan.report` holds the compiler report, including the location of every selected rule.
+It returns these attributes.
 
-The compiler receives a store copy of each DSL file and its original path. The path appears in diagnostics. A new flake store path can cause a fresh report even if the DSL text stays the same.
+| Attribute | Content |
+| --- | --- |
+| `module` | The module to import |
+| `facts` | The combined requirements of all selections, with concrete paths |
+| `selected` | The names of the selected rules and the rules they call |
+| `unsafe` | The unsafe blocks to review, each with `path`, `file`, `line`, `column`, `code` and `module` |
+| `external` | The facts outside `localRoot` |
+| `plans` | One entry per selection with its own `report`, `selected`, `facts` and `unsafe` |
 
-### Compile a single file
+`plans` keeps the order of `selections`. The `report` of an entry is the compiler's JSON report, and its `nodes` show which call caused which requirement. Reading a report uses import from derivation (IFD) during evaluation. A selection with no calls reads no source, and a plan with only such selections builds no compiler.
 
-The `src` form compiles one file. `roots` lists the calls to select. By default, unsafe files lie beside `src`. To place them elsewhere, pass `unsafe` as an attribute set or a function that maps each file name to a module.
+A conflict stops evaluation, and the error trace names the rules that contribute. This includes a conflict between two selections that appears only at the concrete path. `plan.module` resolves package references with the target package set and checks the merged option values through assertions.
+
+### Let each user choose
+
+Give each user a selection with its own prefixes.
 
 ```nix
-plan = inputs.purposes.lib.compile {
-  inherit pkgs;
-  src = ./purposes.dsl;
-  roots = [ "bluetooth" ];
-  unsafe = name: ./unsafe + "/${name}";
-  # or: unsafe = { "bluetooth.nix" = ./unsafe/bluetooth.nix; };
-};
+let
+  forUser = name: {
+    system = [ ];
+    account = [ "users" "users" name ];
+    hm = [ "home-manager" "users" name ];
+  };
+in
+purposes.compile {
+  from = [ ./props ];
+  selections = [
+    { prefixes = forUser "alice"; select = [ "shell" "editor" ]; }
+    { prefixes = forUser "bob"; select = [ "shell" ]; }
+  ];
+}
 ```
 
-With `unsafe`, `plan.unsafe` lists the selected file names. Evaluation stops if a selected name has no module, the function returns `null`, or the module is a path that does not exist. Use paths rather than inline modules so that the module system also imports a file only once when several plans name it. The `unsafe` argument works only with `src`, because a name alone does not say which directory it comes from.
+Both homes receive what `shell` asks of `hm`. A requirement or an unsafe block under `system` applies once, even if both users need it. [users.nix](examples/users.nix) and [users.dsl](examples/users.dsl) form a complete example. Import Home Manager's NixOS module yourself.
+
+### Choose the source files
+
+`from` covers everything that an unsafe block can reach by a relative path. A directory contributes all files below it. A `.dsl` file contributes rules, and any other file keeps its place relative to them. A file that `from` does not cover is absent when the module runs, even if it lies beside the DSL file.
+
+```nix
+from = [
+  ./props
+  ./private/editor.dsl
+  ./private/neovim.nix
+];
+```
+
+No file applies just because `from` covers it. Only a selected unsafe block can import it.
+
+Entries must be Nix paths, not strings. Entries whose names start with `.` are skipped inside directories, so list such a file itself if a module needs it. A symbolic link stops evaluation. In a flake, Git must track each file.
+
+Order and repetition in `from` do not matter. Relative positions hold within one flake source or store path. Rules from another flake input join the same namespace, but a relative path cannot lead from one input to another. Nix writes the generated modules to its store and leaves your repository unchanged.
 
 ### Know what you trust
 
-A DSL file is data. The compiler parses it and runs nothing in it. A rule can name only a file beside its own DSL file: the name grammar allows no directory, and the loaders follow no symbolic link.
+A DSL file can contain code. The compiler runs none of it, but evaluation runs the unsafe blocks that the selection reaches. Treat a DSL file with such a block as Nix code.
 
-An unsafe module is trusted code with the full power of the module system. The compiler detects no conflicts inside it. The assertions still check each declared fact on the final merged value, so a `lib.mkForce` that changes a declared setting fails them. They do not stop a module that redefines `assertions` or acts outside option values. Review every file in `plan.unsafe`.
+An unsafe module has the full power of the module system. The compiler detects no conflicts inside it. The assertions still check each declared fact on the final merged value, so a `lib.mkForce` that changes a declared setting fails them. They do not stop a module that redefines `assertions` or acts outside option values. Review every entry in `plan.unsafe` and the files that its code imports.
 
 ### Check a home against the running system
 
 A home that you manage apart from the system can depend on system settings. The system publishes some of its requirements in a file. Before the home activates, a check compares the home's requirements with that file. Each side compiles its own DSL files and selection. They can use different rule names, because the check compares only option paths and values.
 
-The plan has two attributes for this.
-
-- `plan.facts` lists the combined requirements of the selection. Each fact has an `op` of `set` or `member`, a `path` as a list of option segments, and a `value`. `lib.moduleFor` accepts the same form. The facts are those of `plan.report.forward.facts`, without repeats, ordered by the spelling of the calls that declare them.
-- `plan.selected` lists the names of the selected rules and the rules they call, sorted and without arguments. Use it to look up a service. The check does not use it.
+Each fact in `plan.facts` and `plan.external` has an `op` of `set` or `member`, a `path` as a list of option segments, and a `value`. `lib.moduleFor` accepts the same form. The functions in this section do not depend on a system, so take them from `inputs.purposes.lib`.
 
 In the system configuration, apply the plan and publish the paths that a home may depend on.
 
 ```nix
 let
-  plan = inputs.purposes.lib.compile {
-    inherit pkgs;
-    props = [ ./props ];
-    purposes = [ "foreign_binaries" ];
+  plan = purposes.compile {
+    from = [ ./props ];
+    select = [ "foreign_binaries" ];
   };
 in {
   imports = [ plan.module ];
@@ -365,28 +483,43 @@ in {
 }
 ```
 
-In the home configuration, select the facts that the system must supply and run the check before the activation script crosses Home Manager's write boundary. The check is a program that takes the path of the published file.
+In the home's flake, set `localRoot` to the path that leads to this home. `plan.module` then applies only what lies below that path, with the path removed. The remaining facts are in `plan.external`.
 
 ```nix
 let
-  check = inputs.purposes.lib.requirementsCheck {
-    inherit pkgs;
-    facts = [
-      {
-        op = "set";
-        path = [ "programs" "nix-ld" "enable" ];
-        value = true;
-      }
-    ];
+  home = [ "home-manager" "users" "alice" ];
+  plan = purposes.compile {
+    from = [ ./props ];
+    select = [ "python" ];
+    prefixes = {
+      system = [ ];
+      hm = home;
+    };
+    localRoot = home;
   };
-in {
-  home.activation.systemRequirements = lib.hm.dag.entryBefore [ "writeBoundary" ] ''
-    ${check} /run/current-system/etc/purposes/requirements.json
-  '';
+in
+home-manager.lib.homeManagerConfiguration {
+  pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  modules = [
+    ./home.nix
+    plan.module
+    ({ lib, pkgs, ... }: {
+      home.activation.systemRequirements =
+        let
+          check = inputs.purposes.lib.requirementsCheck {
+            inherit pkgs;
+            facts = plan.external;
+          };
+        in
+        lib.hm.dag.entryBefore [ "writeBoundary" ] ''
+          ${check} /run/current-system/etc/purposes/requirements.json
+        '';
+    })
+  ];
 }
 ```
 
-In practice, take `facts` from the home's own plan instead of writing them by hand. If your DSL marks system settings with a prefix such as `nixos.`, filter `plan.facts` by that prefix. Purposes gives prefixes no meaning. The published paths and the required paths must spell them the same way, and `lib.moduleFor` needs the paths without them.
+The check runs when the home activates, before it writes files. Pass the package set of the machine that activates the home. `requirementsCheck` builds its program for that machine. An unsafe block outside `localRoot` stops evaluation, because the check cannot compare code.
 
 Some versions of `home-manager switch` update the profile before they run the activation script. To catch a mismatch before the profile changes, build the check and pass it the file first.
 
@@ -406,14 +539,27 @@ The check succeeds only if the published requirements imply every required fact.
 **What it cannot see.**
 
 - Only requirements of selected purposes count. An option that is on by default, or that another module sets, is missing from the file. Select a purpose that requires it.
-- Values can be booleans, integers, strings and lists of these. Publishing or requiring a package reference, an attribute set or a string with a store path stops evaluation. `unsafe` modules are not facts, so the check never covers what they set. State the settings that a home depends on as facts beside the `unsafe` clause.
+- Values can be booleans, integers, strings and lists of these. Publishing or requiring a package reference, an attribute set or a string with a store path stops evaluation. Unsafe blocks are not facts, so the check never covers what they set. State the settings that a home depends on as facts beside the `unsafe` clause.
 - The result holds when the check runs. `/run/current-system` is the active system generation, so activate the system before the home. The check does not run again when you later switch or roll back the system.
 
-### Build a custom planner
+## Migrate from `lib.compile` and `unsafe("file.nix")`
 
-`lib.sources props` lists the DSL files of `props` by the rules above. `lib.sourceArguments files` gives the matching `--source` arguments for the CLI, or for your own program built on `readSource`. A report spells each unsafe file from the original path of its DSL file, so `dirOf` of the spelling names the directory of that DSL file and `baseNameOf` names the module.
+The old names are gone, with no deprecation period.
 
-`Purposes.JSON.jsonFacts` encodes the same facts as the CLI's `forward.facts`, `jsonUnsafe` encodes `forward.unsafe`, and `jsonLocation` encodes a node's `location`. If you bypass `plan.module`, import the unsafe modules yourself. Split each dotted path into option segments before passing the facts to `lib.moduleFor`. Each fact carries an `op` of `set` or `member`, a `path`, and a `value`. Keep package references symbolic as `{"ref":"pkgs.git"}`. Pass one group of facts per module evaluation scope.
+| Before | Now |
+| --- | --- |
+| `lib.module pkgs { from; select; }` | `(purposes.compile { from; select; }).module` with `purposes = lib.forSystem system` |
+| `lib.compile { pkgs; props; purposes; }` | `purposes.compile { from; select; }` |
+| `lib.compile { pkgs; src; roots; }` | `purposes.compile { from = [ ./rules.dsl ]; select; }` |
+| `unsafe` argument of `lib.compile` | Import the file in an unsafe block and cover it with `from` |
+| `lib.compiler pkgs` | `packages.${system}.default` |
+| `lib.sources`, `lib.sourceArguments` | Removed. Use `compile` |
+| `plan.report` | `report` of each entry in `plan.plans` |
+| Paths in `plan.unsafe` | Records with `file`, `line`, `column`, `path`, `code` and `module` |
+| `unsafe("audio.nix")` in a rule | An unsafe block with `import ./audio.nix` |
+| `UnsafeFile`, `parseUnsafeFile` in the Haskell library | `UnsafeModule` |
+
+The module system included a file once however many rules named it. With `import ./audio.nix`, each block counts on its own. If several rules named one file, move the block to a rule that they all call.
 
 ## Migrate from `assume` and `evidence`
 
@@ -423,7 +569,7 @@ Earlier versions had an `assume(value)` clause and an `evidence` argument that a
 | --- | --- |
 | `assume(value)` in a rule | `undefined call assume`, with the rule's location |
 | `--have 'assume(value)'` | Parse error |
-| `evidence` passed to `lib.module` or `lib.compile` | Nix reports an unexpected argument |
+| `evidence` passed to `compile` | Nix reports an unexpected argument |
 | `plan.assumptions`, `plan.missingAssumptions` | Missing attribute |
 | `assumptions` in the JSON report | Absent from `forward`, `interior`, and each node's `direct` and `leaves` |
 | `Assume`, `requirementAssumptions` in the Haskell library | Compile error |
@@ -432,19 +578,23 @@ Remove `assume` from every DSL file you load. Every source must validate, so a c
 
 1. **You know whether the machine meets it.** Delete the clause. Select the purpose only where the premise holds, and record the reason in a Nix comment beside the selection.
 2. **The configuration should make it true.** Replace the clause with a setting such as `services.pipewire.enable = true`. This requests the setting. `assume` never did.
-3. **It depends on another option, and the build should fail without it.** Replace the clause with `unsafe("needs-graphics.nix")` and write the check in that module.
+3. **It depends on another option, and the build should fail without it.** Replace the clause with an unsafe block that holds the check.
 
-```nix
-{ config, ... }:
-{
-  assertions = [
+````text
+presentation <= {
+  unsafe ```nix
+    { config, ... }:
     {
-      assertion = config.hardware.graphics.enable;
-      message = "presentation needs hardware.graphics.enable";
+      assertions = [
+        {
+          assertion = config.hardware.graphics.enable;
+          message = "presentation needs hardware.graphics.enable";
+        }
+      ];
     }
-  ];
+  ```
 }
-```
+````
 
 Then remove `evidence` from your Nix calls and every use of the removed attributes.
 

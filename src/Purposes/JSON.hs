@@ -1,13 +1,20 @@
 module Purposes.JSON
-  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation ) where
+  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation
+  , Json(..), parseJson ) where
 
-import Data.Char (ord)
-import Data.List (intercalate)
+import Control.Monad (unless, void, when)
+import Data.Bifunctor (first)
+import Data.Char (chr, digitToInt, ord)
+import Data.List (intercalate, nub)
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
+import Data.Text (Text)
 import qualified Data.Text as Text
 import Numeric (showHex)
 import Purposes
+import qualified Text.Parsec as P
+import Text.Parsec ((<|>))
+import Text.Parsec.String (Parser)
 
 jsonString :: String -> String
 jsonString value = "\"" ++ concatMap escape value ++ "\""
@@ -54,12 +61,24 @@ jsonFacts = jsonArray id . mapMaybe field . requirementFacts
     field (Member path value) = Just (render "member" path value)
     field (Unsafe _) = Nothing
     render operation path value = jsonObject
-      [("op", jsonString operation), ("path", jsonPath path), ("value", jsonValue value)]
+      [ ("op", jsonString operation)
+      , ("path", jsonPath path)
+      , ("segments", jsonSegments (pathSegments path))
+      , ("value", jsonValue value)
+      ]
 
--- | The unsafe file locations, as 'unsafeFileText' spells them, ordered by
--- directory and then name.
+jsonSegments :: [Text] -> String
+jsonSegments = jsonArray (jsonString . Text.unpack)
+
+-- | The unsafe blocks, ordered by the location of the opening fence and then by
+-- the option path.
 jsonUnsafe :: Requirements -> String
-jsonUnsafe = jsonArray (jsonString . Text.unpack . unsafeFileText) . Set.toAscList . requirementUnsafe
+jsonUnsafe = jsonArray block . Set.toAscList . requirementUnsafe
+  where
+    block unsafe = jsonObject $ locationFields (unsafeLocation unsafe) ++
+      [ ("path", jsonSegments (unsafePath unsafe))
+      , ("code", jsonString (Text.unpack (unsafeCode unsafe)))
+      ]
 
 jsonConflict :: Conflict -> String
 jsonConflict conflict = jsonObject $
@@ -75,8 +94,67 @@ jsonConflict conflict = jsonObject $
     literal value = jsonValue value
 
 jsonLocation :: Location -> String
-jsonLocation location = jsonObject
+jsonLocation = jsonObject . locationFields
+
+locationFields :: Location -> [(String, String)]
+locationFields location =
   [ ("file", jsonString (locationSource location))
   , ("line", show (locationLine location))
   , ("column", show (locationColumn location))
   ]
+
+-- | The JSON subset that the DSL's values cover. A number with a fraction or
+-- exponent, null and a repeated key fail to parse.
+data Json = Literal Value | Array [Json] | Object [(String, Json)]
+
+-- | The error is a line and a column, so that it carries no value.
+parseJson :: Text -> Either (Int, Int) Json
+parseJson = first (place . P.errorPos) . P.parse (space *> jsonParser <* P.eof) "" . Text.unpack
+  where
+    place position = (P.sourceLine position, P.sourceColumn position)
+
+space :: Parser ()
+space = P.skipMany (P.oneOf " \t\r\n")
+
+token :: Parser a -> Parser a
+token parser = parser <* space
+
+jsonParser :: Parser Json
+jsonParser = token (Literal . Text <$> string)
+  <|> token (Literal . Number <$> integer)
+  <|> token (Literal (Boolean True) <$ P.string "true")
+  <|> token (Literal (Boolean False) <$ P.string "false")
+  <|> Array <$> group '[' ']' jsonParser
+  <|> object
+  where
+    group open close item =
+      P.between (token (P.char open)) (token (P.char close)) (P.sepBy item (token (P.char ',')))
+
+    object = do
+      members <- group '{' '}' ((,) <$> token string <* token (P.char ':') <*> jsonParser)
+      let keys = map fst members
+      when (nub keys /= keys) (fail "duplicate key")
+      pure (Object members)
+
+    integer = do
+      sign <- P.option id (negate <$ P.char '-')
+      digits <- P.string "0" <|> ((:) <$> P.oneOf ['1' .. '9'] <*> P.many ascii)
+      P.notFollowedBy (P.oneOf ".eE" <|> ascii)
+      pure (sign (read digits))
+    ascii = P.oneOf ['0' .. '9']
+
+    string = P.between (P.char '"') (P.char '"') (P.many character)
+    character = P.satisfy (\char -> char >= ' ' && char /= '"' && char /= '\\')
+      <|> (P.char '\\' *> escape)
+    escape = P.oneOf "\"\\/"
+      <|> P.choice [value <$ P.char name | (name, value) <- zip "bfnrt" "\b\f\n\r\t"]
+      <|> (P.char 'u' *> (unit >>= codePoint))
+    unit = foldl (\value digit -> value * 16 + digitToInt digit) 0 <$> P.count 4 P.hexDigit
+    codePoint high
+      | high >= 0xD800 && high < 0xDC00 = do
+          void (P.string "\\u")
+          low <- unit
+          unless (low >= 0xDC00 && low < 0xE000) (fail "unpaired surrogate")
+          pure (chr (0x10000 + (high - 0xD800) * 0x400 + (low - 0xDC00)))
+      | high >= 0xDC00 && high < 0xE000 = fail "unpaired surrogate"
+      | otherwise = pure (chr high)

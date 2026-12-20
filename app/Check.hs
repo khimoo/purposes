@@ -42,4 +42,4 @@ describe (Different fact) = "  " ++ factText fact ++ ": the published requiremen
 factText :: Fact Value -> String
 factText (Assign path _) = Text.unpack (pathText path) ++ " (set)"
 factText (Member path _) = Text.unpack (pathText path) ++ " (member)"
-factText (Unsafe file) = Text.unpack (unsafeFileText file)
+factText (Unsafe block) = renderLocation (unsafeLocation block) ++ " (unsafe)"

@@ -1,55 +1,103 @@
-{
-  pkgs,
-  compile,
-  module,
-  sources,
-  sourceArguments,
-}:
+{ pkgs, compile }:
 let
   inherit (pkgs) lib;
-  files = {
-    "bluetooth.nix" = ./unsafe/bluetooth.nix;
-    "audio.nix" = ./unsafe/audio.nix;
-    "forced.nix" = ./unsafe/forced.nix;
-  };
-  plan =
-    roots: extra:
-    compile (
-      {
-        inherit pkgs roots;
-        src = ./backend.dsl;
-      }
-      // extra
-    );
   fails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
-  selected = plan [
-    "editor"
-    "desktop"
-  ] { };
-  evaluate =
-    modules:
+  rejected = plan: fails { inherit (plan) facts module; };
+  count = value: lib.count (x: x == value);
+  sorted = lib.sort lib.lessThan;
+  fact = op: path: value: { inherit op path value; };
+
+  scope =
+    let
+      list =
+        type:
+        lib.mkOption {
+          type = lib.types.listOf type;
+          default = [ ];
+        };
+    in
+    {
+      fonts = list lib.types.str;
+      packages = list lib.types.package;
+      log = list lib.types.str;
+      bluetooth = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+      };
+    };
+  assertions = lib.mkOption {
+    type = lib.types.listOf lib.types.attrs;
+    default = [ ];
+  };
+  # A system whose homes are submodules, like Home Manager's NixOS module.
+  evaluateFor =
+    target: modules:
     (lib.evalModules {
-      specialArgs = { inherit pkgs; };
+      specialArgs.pkgs = target;
       modules = modules ++ [
         {
           options = {
-            assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; };
-            test.fonts = lib.mkOption { type = lib.types.listOf lib.types.str; };
-            test.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
-            test.bluetooth = lib.mkOption { type = lib.types.bool; };
-            test.log = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              default = [ ];
+            inherit assertions;
+            test = scope // {
+              accounts = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.submodule {
+                    options.groups = lib.mkOption {
+                      type = lib.types.listOf lib.types.str;
+                      default = [ ];
+                    };
+                  }
+                );
+                default = { };
+              };
+            };
+            home-manager.users = lib.mkOption {
+              type = lib.types.attrsOf (
+                lib.types.submoduleWith {
+                  specialArgs.pkgs = target;
+                  modules = [ { options.test = scope; } ];
+                }
+              );
+              default = { };
             };
           };
         }
       ];
     }).config;
+  evaluate = evaluateFor pkgs;
+  # A home that is evaluated on its own.
+  evaluateHome =
+    modules:
+    (lib.evalModules {
+      specialArgs = {
+        inherit pkgs;
+        name = "alice";
+      };
+      modules = modules ++ [
+        {
+          options = {
+            inherit assertions;
+            test = scope;
+          };
+        }
+      ];
+    }).config;
   passes = config: builtins.all (a: a.assertion) config.assertions;
-  unsafeValues = config: { inherit (config.test) log bluetooth fonts; };
-  good = evaluate [ selected.module ];
+
+  # Without prefixes, paths stay as written.
+  plan =
+    select:
+    compile {
+      from = [ ./backend ];
+      inherit select;
+    };
+  desktop = plan [
+    "editor"
+    "desktop"
+  ];
+  good = evaluate [ desktop.module ];
   changed = evaluate [
-    selected.module
+    desktop.module
     {
       test.fonts = lib.mkForce [
         "a"
@@ -58,55 +106,168 @@ let
       ];
     }
   ];
-  mapped = plan [
+  # The package set of the target, not of the compiler, resolves references.
+  otherTarget = evaluateFor (
+    pkgs
+    // {
+      hello = pkgs.git;
+      git = pkgs.hello;
+    }
+  ) [ desktop.module ];
+  mixer = plan [
+    "mixer"
     "audio"
-    "bluetooth"
-  ] { unsafe = files; };
-  resolved = plan [ "audio" ] { unsafe = name: ./unsafe + "/${name}"; };
-  wired = evaluate [ mapped.module ];
-  # Inline modules have no shared key, so only the plan keeps them from repeating.
-  inline = evaluate [
-    (plan
-      [
-        "audio"
-        "bluetooth"
-      ]
-      {
-        unsafe = {
-          "bluetooth.nix".test.log = [ "bluetooth" ];
-          "audio.nix".test.log = [ "audio" ];
-        };
-      }
-    ).module
   ];
-  forced = evaluate [ (plan [ "forced" ] { unsafe = files; }).module ];
-  # Path modules share a key, so two plans that name one file include it once.
-  twoPlans = evaluate [
-    (plan [ "bluetooth" ] { unsafe = files; }).module
-    resolved.module
+  mixed = evaluate [ mixer.module ];
+  audioRecord = lib.findFirst (
+    u: lib.hasInfix "import ./audio.nix" u.code
+  ) (throw "no record for audio.nix") mixer.unsafe;
+  twice = plan [ "twice" ];
+  twiceConfig = evaluate [ twice.module ];
+  forced = evaluate [ (plan [ "forced" ]).module ];
+
+  # Which files an unsafe block can reach.
+  probe =
+    from:
+    (evaluate [
+      (compile {
+        inherit from;
+        select = [ "probe" ];
+      }).module
+    ]).test.log;
+  explicit = compile {
+    from = [
+      ./backend/shared/relative.nix
+      ./backend/audio/audio.nix
+      ./backend/audio/audio.dsl
+      ./backend/rules.dsl
+    ];
+    select = [ "audio" ];
+  };
+  overlapping = compile {
+    from = [
+      ./backend/rules.dsl
+      ./backend/audio
+      ./backend
+      ./backend/audio/audio.dsl
+    ];
+    select = [
+      "audio"
+      "mixer"
+    ];
+  };
+
+  # A source tree in a store object of its own, as from another flake input. Its
+  # rules.dsl and shared/relative.nix have the same relative paths as ours.
+  foreignTree =
+    /.
+    + builtins.unsafeDiscardStringContext (
+      builtins.path {
+        path = ./foreign;
+        name = "purposes-foreign";
+      }
+    );
+  foreign =
+    from:
+    compile {
+      inherit from;
+      select = [
+        "foreign"
+        "audio"
+      ];
+    };
+  foreignFirst = foreign [
+    foreignTree
+    ./backend
+  ];
+  foreignLast = foreign [
+    ./backend
+    foreignTree
+  ];
+  foreignConfig = evaluate [ foreignFirst.module ];
+
+  home = name: [
+    "home-manager"
+    "users"
+    name
+  ];
+  prefixesOf = name: {
+    system = [ ];
+    account = [
+      "test"
+      "accounts"
+      name
+    ];
+    hm = home name;
+  };
+  as = name: select: {
+    inherit select;
+    prefixes = prefixesOf name;
+  };
+  mapped =
+    selections:
+    compile {
+      from = [ ./mapped ];
+      inherit selections;
+    };
+  two = mapped [
+    (as "alice" [
+      "greet"
+      "greet_home"
+      ''font("a")''
+      ''join("audio")''
+    ])
+    (as "bob" [
+      "greet"
+      ''font("b")''
+    ])
+  ];
+  twoConfig = evaluate [ two.module ];
+  twoHomes = twoConfig.home-manager.users;
+  # The list comes from one selection and its members from others.
+  merged = evaluate [
+    (mapped [
+      (as "alice" [ ''system_font("b")'' ])
+      (as "bob" [ "system_fonts" ])
+      (as "carol" [ ''system_font("b")'' ])
+    ]).module
+  ];
+  # Two prefixes can lead to one option.
+  aliased = evaluate [
+    (mapped [
+      (as "alice" [ ''join("audio")'' ])
+      (as "bob" [ ''alice_groups("audio")'' ])
+    ]).module
+  ];
+  forcedHome = evaluate [ (mapped [ (as "alice" [ "forced_home" ]) ]).module ];
+  partlyEmpty = mapped [
+    (as "alice" [ ])
+    (as "bob" [ "tools" ])
   ];
 
-  # Several DSL files form one namespace; unsafe files resolve beside the DSL file that names them.
-  project =
-    props: purposes: extra:
-    compile (
-      {
-        inherit pkgs props purposes;
-      }
-      // extra
-    );
-  tree = project [ ./props ./extra.dsl ] [ "extra" "audio" "mixer" ] { };
-  # The same files listed again, in another order, under several entries.
-  reordered = project [ ./extra.dsl ./props/net ./props ./props/base.dsl ] [ "mixer" "audio" "extra" ] { };
-  built = evaluate [ tree.module ];
-  sorted = lib.sort lib.lessThan;
-  propsFiles = sources ./props;
-  # The compiler's arguments carry the DSL files as their only store dependencies.
-  argumentContext = builtins.attrNames (
-    builtins.getContext (lib.concatStrings (sourceArguments propsFiles))
-  );
+  standalone =
+    select:
+    compile {
+      from = [ ./mapped ];
+      inherit select;
+      prefixes = prefixesOf "alice";
+      localRoot = home "alice";
+    };
+  alone = standalone [
+    "greet_home"
+    ''join("audio")''
+  ];
+  aloneConfig = evaluateHome [ alone.module ];
+
+  users = import ../examples/users.nix { inherit compile; };
 in
-assert selected.unsafe == [ ];
+assert desktop.unsafe == [ ];
+assert
+  desktop.selected == [
+    "desktop"
+    "editor"
+  ];
+assert builtins.length desktop.plans == 1;
 assert
   good.test.fonts == [
     "a"
@@ -120,41 +281,45 @@ assert
   ];
 assert passes good;
 assert !(passes changed);
-assert fails (
-  plan [
-    "editor"
-    "other"
-  ] { }
-);
 assert
-  mapped.unsafe == [
-    "audio.nix"
-    "bluetooth.nix"
+  otherTarget.test.packages == [
+    pkgs.git
+    pkgs.hello
   ];
+assert passes otherTarget;
+assert rejected (plan [
+  "editor"
+  "other"
+]);
+
+# Rules that share a definition place it once, and it keeps its relative imports.
 assert
-  lib.sort lib.lessThan wired.test.log == [
+  sorted mixed.test.log == [
     "audio"
     "bluetooth"
-  ];
-assert wired.test.bluetooth;
-assert
-  lib.sort lib.lessThan inline.test.log == [
-    "audio"
-    "bluetooth"
+    "relative"
   ];
 assert
-  lib.sort lib.lessThan wired.test.fonts == [
+  sorted mixed.test.fonts == [
     "a"
     "z"
   ];
-assert passes wired;
-assert unsafeValues (evaluate [ resolved.module ]) == unsafeValues wired;
-assert !(fails mapped.module);
+assert mixed.test.bluetooth && passes mixed;
+assert builtins.length mixer.unsafe == 2;
+assert audioRecord.path == [ ];
+assert baseNameOf audioRecord.file == "audio.dsl";
+assert builtins.isInt audioRecord.line && builtins.isInt audioRecord.column;
 assert
-  lib.sort lib.lessThan twoPlans.test.log == [
+  sorted (evaluate [ audioRecord.module ]).test.log == [
     "audio"
-    "bluetooth"
+    "relative"
   ];
+# Two blocks are two definitions, even with equal text. The module system still
+# includes the path that both import once.
+assert builtins.length twice.unsafe == 2;
+assert count "audio" twiceConfig.test.log == 2;
+assert count "relative" twiceConfig.test.log == 1;
+# The assertions check the value after an unsafe module has changed it.
 assert
   forced.test.fonts == [
     "a"
@@ -162,83 +327,166 @@ assert
   ];
 assert forced.test.log == [ "forced" ];
 assert !(passes forced);
-assert fails (plan [ "audio" ] { }).module;
-assert fails (plan [ "audio" ] { unsafe = builtins.removeAttrs files [ "audio.nix" ]; }).module;
-assert fails
-  (plan [ "audio" ] { unsafe = name: if name == "audio.nix" then null else files.${name}; }).module;
-assert fails (plan [ "audio" ] { unsafe = name: ./unsafe + "/missing-${name}"; }).module;
-assert fails (plan [ "audio" ] { unsafe = ./unsafe; }).module;
+
+# Only files that from covers are available, and none is imported by itself.
+assert probe [ ./backend/audio/probe.dsl ] == [ "absent" ];
 assert
-  map toString propsFiles == map toString [
-    ./props/audio/audio.dsl
-    ./props/audio/mixer.dsl
-    ./props/base.dsl
-    ./props/forced/forced.dsl
-    ./props/net/bluetooth.dsl
-    ./props/ui/nested/deep/display.dsl
-    ./props/ui/other.dsl
-  ];
-assert builtins.length argumentContext == builtins.length propsFiles;
-assert builtins.all (lib.hasSuffix "-purposes-source.dsl") argumentContext;
+  probe [
+    ./backend/audio/probe.dsl
+    ./backend/audio/neighbour.nix
+  ] == [ "present" ];
+assert probe [ ./backend ] == [ "present" ];
 assert
-  tree.unsafe == [
-    ./props/audio/audio.nix
-    ./props/audio/shared.nix
-    ./props/net/shared.nix
-  ];
-assert
-  sorted built.test.log == [
+  sorted (evaluate [ explicit.module ]).test.log == [
     "audio"
-    "audio/shared"
-    "extra"
-    "net/shared"
+    "bluetooth"
+    "relative"
+  ];
+assert overlapping.facts == mixer.facts;
+assert builtins.length overlapping.unsafe == builtins.length mixer.unsafe;
+assert sorted (evaluate [ overlapping.module ]).test.log == sorted mixed.test.log;
+assert rejected (compile {
+  from = [ ./missing ];
+  select = [ "editor" ];
+});
+assert rejected (compile {
+  from = [ ./links/source ];
+  select = [ "linked" ];
+});
+
+# Trees share one namespace, but each keeps its own files.
+assert
+  sorted foreignConfig.test.log == [
+    "audio"
+    "bluetooth"
+    "foreign"
     "relative"
   ];
 assert
-  built.test.fonts == [
+  sorted (evaluate [ foreignLast.module ]).test.log == sorted foreignConfig.test.log;
+
+# Each selection reaches its own home, and shared system modules apply once.
+assert twoHomes.alice.test.fonts == [ "a" ];
+assert twoHomes.bob.test.fonts == [ "b" ];
+# greet and greet_home hold separate blocks.
+assert
+  twoHomes.alice.test.log == [
+    "home of alice"
+    "home of alice"
+  ];
+assert twoHomes.bob.test.log == [ "home of bob" ];
+assert builtins.elem pkgs.hello twoHomes.alice.test.packages;
+assert !(builtins.elem pkgs.hello twoHomes.bob.test.packages);
+assert twoConfig.test.log == [ "system" ];
+assert twoConfig.test.bluetooth;
+assert twoConfig.test.accounts.alice.groups == [ "audio" ];
+assert !(twoConfig.test.accounts ? bob);
+assert passes twoConfig;
+assert builtins.elem (fact "set" (home "bob" ++ [
+  "test"
+  "fonts"
+]) [ "b" ]) two.facts;
+assert builtins.length (builtins.filter (u: u.path == [ ]) two.unsafe) == 1;
+assert builtins.length (builtins.filter (u: u.path == home "alice") two.unsafe) == 2;
+assert builtins.length (builtins.filter (u: u.path == home "bob") two.unsafe) == 1;
+assert
+  two.selected == [
+    "font"
+    "greet"
+    "greet_home"
+    "join"
+    "tools"
+  ];
+assert
+  map (p: p.selected) two.plans == [
+    [
+      "font"
+      "greet"
+      "greet_home"
+      "join"
+      "tools"
+    ]
+    [
+      "font"
+      "greet"
+    ]
+  ];
+assert
+  map (p: sorted (map (node: node.call.name) p.report.nodes)) two.plans
+  == map (p: p.selected) two.plans;
+
+# Requirements combine, and conflict, at their concrete paths.
+assert
+  merged.test.fonts == [
     "a"
     "b"
-    "a"
   ];
-assert built.test.bluetooth;
-assert passes built;
-assert
-  !builtins.any (node: builtins.elem node.call.name [
-    "other"
-    "absent"
-    "forced"
-  ]) tree.report.nodes;
-assert reordered.unsafe == tree.unsafe;
-assert reordered.report.sources == tree.report.sources;
-assert reordered.report.forward == tree.report.forward;
-assert reordered.report.nodes == tree.report.nodes;
-assert (project ./props [ "editor" ] { }).unsafe == [ ];
-assert fails (project [ ./props ] [ "editor" "other" ] { });
-assert fails (project [ ./props ] [ "absent" ] { }).module;
-assert fails (project [ ./missing ] [ "editor" ] { });
-assert fails (project [ (toString ./extra.dsl) ] [ "extra" ] { });
-assert fails (project [ ./props ] [ "audio" ] { unsafe = files; });
-assert
-  let
-    empty = project [ ./missing ] [ ] { pkgs = throw "forced the compiler package set"; };
-  in
-  empty.module.imports == [ ]
-  && empty.report.nodes == [ ]
-  && empty.unsafe == [ ]
-  && empty.report.forward.facts == [ ];
-assert
-  (evaluate [
-    (module pkgs {
-      from = ./backend.dsl;
-      select = [ "desktop" ];
+assert passes merged;
+assert aliased.test.accounts.alice.groups == [ "audio" ];
+assert passes aliased;
+assert rejected (mapped [
+  (as "alice" [ ''system_font("c")'' ])
+  (as "bob" [ "system_fonts" ])
+]);
+assert rejected (mapped [
+  (as "alice" [ ''join("audio")'' ])
+  (as "bob" [ ''alice_groups("video")'' ])
+]);
+assert rejected (mapped [
+  (as "alice" [ ''font("a")'' ])
+  (as "alice" [ ''font("b")'' ])
+]);
+assert forcedHome.home-manager.users.alice.test.fonts == [ "b" ];
+assert !(passes forcedHome);
+assert rejected (compile {
+  from = [ ./backend ];
+  select = [ "editor" ];
+  selections = [ ];
+});
+
+# A standalone home applies what lies below localRoot and hands over the rest.
+assert aloneConfig.test.log == [ "home of alice" ];
+assert aloneConfig.test.fonts == [ "a" ];
+assert builtins.elem pkgs.hello aloneConfig.test.packages;
+assert passes aloneConfig;
+assert !aloneConfig.test.bluetooth;
+assert builtins.length alone.external == 2;
+assert builtins.elem (fact "set" [ "test" "bluetooth" ] true) alone.external;
+assert builtins.elem (fact "member" [ "test" "accounts" "alice" "groups" ] "audio") alone.external;
+assert (standalone [ ''font("a")'' ]).external == [ ];
+assert rejected (standalone [ "greet" ]);
+
+# An empty selection reads no source and builds no compiler.
+assert builtins.all
+  (
+    empty:
+    empty.facts == [ ]
+    && empty.selected == [ ]
+    && empty.unsafe == [ ]
+    && (evaluate [ empty.module ]).assertions == [ ]
+  )
+  [
+    (compile {
+      from = [ ./missing ];
+      select = [ ];
     })
-  ]).test.fonts == good.test.fonts;
-assert fails (project [ ./links/module ] [ "linked" ] { }).module;
-assert fails (project [ ./links/source ] [ "linked" ] { });
-assert fails (project [ ./links/source/alias.dsl ] [ "linked" ] { });
+    (compile {
+      from = [ ./missing ];
+      selections = [ ];
+    })
+    (compile {
+      from = [ ./missing ];
+      selections = [ (as "alice" [ ]) ];
+    })
+  ];
 assert
-  let
-    forcedProject = evaluate [ (project [ ./props ] [ "forced" ] { }).module ];
-  in
-  forcedProject.test.log == [ "forced" ] && !(passes forcedProject);
+  map (p: p.selected) partlyEmpty.plans == [
+    [ ]
+    [ "tools" ]
+  ];
+assert !((evaluate [ partlyEmpty.module ]).home-manager.users ? alice);
+
+assert builtins.elem (fact "member" [ "users" "users" "alice" "extraGroups" ] "podman") users.facts;
+assert builtins.elem (fact "set" (home "bob" ++ [ "programs" "zsh" "enable" ]) true) users.facts;
+assert map (u: u.path) users.unsafe == [ (home "alice") ];
 pkgs.runCommand "purposes-backend" { } "touch $out"

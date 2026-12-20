@@ -1,1 +1,8 @@
-audio <= { bluetooth, unsafe("audio.nix"), unsafe("shared.nix") }
+audio <= { bluetooth,
+  unsafe ```nix
+  import ./audio.nix
+  ```,
+  unsafe ```nix
+  import ./shared.nix
+  ```
+}

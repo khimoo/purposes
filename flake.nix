@@ -17,9 +17,9 @@
         path = ./templates/nixos;
         description = "Add purposes alongside an existing NixOS configuration";
       };
-      lib = import ./nix { inherit lib; };
+      lib = import ./nix { inherit nixpkgs; };
       packages = systems (system: {
-        default = self.lib.compiler nixpkgs.legacyPackages.${system};
+        default = (self.lib.forSystem system).compiler;
       });
       checks = systems (system: {
         conformance =
@@ -52,16 +52,12 @@
             touch "$out"
           '';
         requirements = import ./test/requirements.nix {
-          inherit (self.lib) compile publicRequirements requirementsCheck;
+          inherit (self.lib) publicRequirements requirementsCheck;
+          inherit (self.lib.forSystem system) compile;
           pkgs = nixpkgs.legacyPackages.${system};
         };
         backend = import ./test/backend.nix {
-          inherit (self.lib)
-            compile
-            module
-            sources
-            sourceArguments
-            ;
+          inherit (self.lib.forSystem system) compile;
           pkgs = nixpkgs.legacyPackages.${system};
         };
       });

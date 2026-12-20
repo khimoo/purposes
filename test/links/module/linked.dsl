@@ -1,1 +1,5 @@
-linked <= { unsafe("linked.nix") }
+linked <= {
+  unsafe ```nix
+  import ./linked.nix
+  ```
+}

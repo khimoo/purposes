@@ -1,1 +1,5 @@
-mixer <= { audio, unsafe("shared.nix") }
+mixer <= { audio,
+  unsafe ```nix
+  import ./shared.nix
+  ```
+}

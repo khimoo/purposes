@@ -33,7 +33,7 @@ def check(case, compiler, src):
         assert [c["path"] for c in report["conflicts"]] == ["p"], case["name"]
         return
     assert not report["conflicts"], case["name"]
-    facts = report["forward"]["facts"]
+    facts = [{key: fact[key] for key in ("op", "path", "value")} for fact in report["forward"]["facts"]]
     if "set" in want:
         expected = [{"op": "set", "path": "p", "value": want["set"]}]
     else:

@@ -19,7 +19,8 @@ main = do
   groundingAndRelation
   conflictReporting
   exactLists
-  unsafeFiles
+  unsafeBlocks
+  optionPrefixes
   projects
   putStrLn "Library API verification passed"
 
@@ -218,31 +219,15 @@ exactLists = do
       , "scalar <= { q = 1, q has 1 }"
       ]
 
-unsafeFiles :: IO ()
-unsafeFiles = do
-  bluetoothFile <- right (parseUnsafeFile "bluetooth.nix")
-  audioFile <- right (parseUnsafeFile "audio.nix")
-  otherFile <- right (parseUnsafeFile "other_2.d-x.nix")
-  equal "a file name keeps its text" "bluetooth.nix" (unsafeFileText bluetoothFile)
-  forM_ ["", ".nix", ".b.nix", "-b.nix", "b", "b.txt", "b.nix.txt", "b\\c.nix", "b nix.nix", " b.nix", "b.nix ", "\38634.nix", "a/", "/", "a/.b.nix", "a/b.txt"] $
-    \name -> expectLeft (show name) (parseUnsafeFile name)
-  located <- right (parseUnsafeFile "./props/x/../net//bluetooth.nix")
-  equal "a location is normalized" "props/net/bluetooth.nix" (unsafeFileText located)
-  equal "a location has a directory" "props/net" (unsafeFileDirectory located)
-  equal "a location has a name" "bluetooth.nix" (unsafeFileName located)
-  rooted <- right (parseUnsafeFile "/b.nix")
-  equal "a file at the root" ("/", "/b.nix") (unsafeFileDirectory rooted, unsafeFileText rooted)
-  equal "a ground unsafe fact" (Right (Unsafe bluetoothFile)) (parseFact "unsafe(\"bluetooth.nix\")")
-  equal "a query names an unsafe file by location" (Right (Unsafe located))
-    (parseFact "unsafe(\"props/net/bluetooth.nix\")")
-  expectLeft "a parameter cannot name an unsafe file" (parse "a(f) <= { unsafe(f) }")
-  expectLeft "a list cannot name an unsafe file" (parse "a <= { unsafe([\"a.nix\"]) }")
-  expectLeft "an unsafe file has no directory" (parse "a <= { unsafe(\"../a.nix\") }")
+unsafeBlocks :: IO ()
+unsafeBlocks = do
+  expectLeft "a file name is no block" (parse "a <= { unsafe(\"a.nix\") }")
+  expectLeft "a fact holds no block" (parseFact "unsafe ```nix\n{ }\n```")
   unsafeName <- right (parseName "unsafe")
   reserved <- right (parse "unsafe <= {}")
   expectError "unsafe is reserved" (ReservedRule unsafeName) (validate reserved)
 
-  validated <- right (parse source) >>= right . validate
+  validated <- right (parseSource "./dir//desk.dsl" source) >>= right . validate
   bluetooth <- right (parseCall "bluetooth")
   audio <- right (parseCall "audio")
   desk <- right (parseCall "desk")
@@ -252,49 +237,87 @@ unsafeFiles = do
       forward = Galois.lower connection (rootPurposes grounded)
       have = foldMap requirement
       enable = Assign enabled (Boolean True)
-      both = Set.fromList [audioFile, bluetoothFile]
+      block line path = UnsafeModule (Location "./dir//desk.dsl" line 10) path
+      bluetoothBlock = block 2 [] "  import ./bluetooth.nix\n"
+      audioBlock = block 7 ["hm"] "import ./audio.nix\n"
+      otherBlock = block 2 ["hm"] (unsafeCode bluetoothBlock)
+      both = Set.fromList [audioBlock, bluetoothBlock]
       satisfied evidence = purposeCalls (Galois.upper connection (have (enable : evidence)))
       node call = maybe (fail ("missing node " ++ show call)) pure (Map.lookup call (groundedNodes grounded))
-  equal "forward unsafe files are deduplicated" both (requirementUnsafe forward)
-  equal "unsafe files are not facts" [enable] (requirementFacts forward)
-  equal "unsafe files never conflict" [] (conflictDetails forward)
+  equal "forward blocks keep their place and code" both (requirementUnsafe forward)
+  equal "blocks are not facts" [enable] (requirementFacts forward)
+  equal "blocks never conflict" [] (conflictDetails forward)
   audioNode <- node audio
   deskNode <- node desk
-  equal "direct unsafe files" both (requirementUnsafe (nodeFacts audioNode))
-  equal "a caller has no direct unsafe file" Set.empty (requirementUnsafe (nodeFacts deskNode))
-  equal "a caller inherits unsafe files" both (requirementUnsafe (nodeLeaves deskNode))
+  equal "direct blocks" (Set.singleton audioBlock) (requirementUnsafe (nodeFacts audioNode))
+  equal "a caller has no direct block" Set.empty (requirementUnsafe (nodeFacts deskNode))
+  equal "a caller inherits blocks" both (requirementUnsafe (nodeLeaves deskNode))
 
-  equal "unsafe files need explicit evidence" Set.empty (satisfied [])
-  equal "a published setting cannot cover a missing module" [Unpublished (Unsafe audioFile)]
-    (unmet forward (have [enable, Unsafe bluetoothFile]))
+  equal "blocks need explicit evidence" Set.empty (satisfied [])
+  equal "evidence at another option path does not count" Set.empty (satisfied [Unsafe otherBlock])
+  equal "a published setting cannot cover a missing block" [Unpublished (Unsafe audioBlock)]
+    (unmet forward (have [enable, Unsafe bluetoothBlock]))
   equal "explicit evidence satisfies every call" (Set.fromList [bluetooth, audio, desk])
-    (satisfied [Unsafe bluetoothFile, Unsafe audioFile])
-  equal "interior keeps the supported unsafe files" (have [enable, Unsafe bluetoothFile])
-    (Galois.interior connection (have [enable, Unsafe bluetoothFile, Unsafe otherFile]))
+    (satisfied [Unsafe bluetoothBlock, Unsafe audioBlock])
+  equal "interior keeps the supported blocks" (have [enable, Unsafe bluetoothBlock])
+    (Galois.interior connection (have [enable, Unsafe bluetoothBlock, Unsafe otherBlock]))
 
-  let one = have [Unsafe bluetoothFile]
-      two = have [Unsafe bluetoothFile, Unsafe audioFile]
-  equal "fewer unsafe files are below more" True (Galois.below one two)
-  equal "more unsafe files are not below fewer" False (Galois.below two one)
-  equal "distinct unsafe files are incomparable" False (Galois.below (have [Unsafe audioFile]) one)
-  joinLaws [mempty, one, two, have [Unsafe otherFile], have [enable, Unsafe audioFile]]
+  let one = have [Unsafe bluetoothBlock]
+      two = have [Unsafe bluetoothBlock, Unsafe audioBlock]
+  equal "fewer blocks are below more" True (Galois.below one two)
+  equal "more blocks are not below fewer" False (Galois.below two one)
+  joinLaws [mempty, one, two, have [Unsafe otherBlock], have [enable, Unsafe audioBlock]]
   where
     source = Text.unlines
-      [ "bluetooth <= { hw.bluetooth = true, unsafe(\"bluetooth.nix\") }"
-      , "audio <= { bluetooth, unsafe( \"audio.nix\" ), unsafe(\"bluetooth.nix\"), }"
+      [ "bluetooth <= { hw.bluetooth = true,"
+      , "  unsafe ```nix"
+      , "  import ./bluetooth.nix"
+      , "  ```"
+      , "}"
+      , "audio <= { bluetooth, hm."
+      , "  unsafe ```nix"
+      , "import ./audio.nix"
+      , "```, }"
       , "desk <= { audio, bluetooth }"
       ]
+
+optionPrefixes :: IO ()
+optionPrefixes = do
+  validated <- right (parse "a <= { hm.p = [1] } b <= { home.p has 1 } c <= { x = 1 }") >>= right . validate
+  a <- right (parseCall "a")
+  b <- right (parseCall "b")
+  c <- right (parseCall "c")
+  hm <- right (parseName "hm")
+  home <- right (parseName "home")
+  x <- right (parseName "x")
+  xPath <- right (parsePath "x")
+  exact <- right (parseFact "users.\"first.last\".p = [1]")
+  dotted <- right (parseFact "users.first.last.p = [1]")
+  let user = ["users", "first.last"]
+      mapping = Map.fromList [(hm, user), (home, user)]
+      satisfied evidence = do
+        grounded <- right (instantiateWith (prefixes mapping) validated (Query [a] [b] mempty))
+        pure (purposeCalls (Galois.upper (relation grounded) (requirement evidence)))
+  equal "segments keep a dotted component" [["users", "first.last", "p"]]
+    [pathSegments path | Assign path _ <- [exact]]
+  equal "dotted text does not tell the paths apart" False (exact == dotted)
+  satisfied exact >>= equal "mapped paths meet concrete evidence" (Set.fromList [a, b])
+  satisfied dotted >>= equal "a different path is no evidence" Set.empty
+  expectError "a used path needs a prefix" (UnmappedPath (Location "purposes" 1 43) xPath)
+    (() <$ instantiateWith (prefixes mapping) validated (Query [c] [] mempty))
+  expectError "a path needs a component" (EmptyPath (Location "purposes" 1 43) xPath)
+    (() <$ instantiateWith (prefixes (Map.singleton x [])) validated (Query [c] [] mempty))
 
 projects :: IO ()
 projects = do
   let source name text = Source name (Text.unlines text)
-      net = source "props/net/net.dsl" ["bluetooth <= { hw.bluetooth = true, unsafe(\"shared.nix\") }"]
-      audio = source "./props/audio/audio.dsl" ["audio <= { bluetooth, unsafe(\"shared.nix\") }"]
-      mixer = source "props/audio/mixer.dsl" ["", "  mixer <= { audio, unsafe(\"shared.nix\") }"]
+      net = source "props/net/net.dsl" ["bluetooth <= { hw.bluetooth = true, unsafe ```nix", "import ./shared.nix", "``` }"]
+      audio = source "props/audio/audio.dsl" ["audio <= { bluetooth, unsafe ```nix", "import ./shared.nix", "``` }"]
+      mixer = source "props/audio/mixer.dsl" ["", "  mixer <= { audio, unsafe ```nix", "import ./shared.nix", "``` }"]
       other = source "/etc/other.dsl" ["other <= { hw.bluetooth = false }"]
       sources = [net, audio, mixer, other]
   project <- right (loadProject sources)
-  equal "sources are normalized and sorted"
+  equal "sources are sorted"
     ["/etc/other.dsl", "props/audio/audio.dsl", "props/audio/mixer.dsl", "props/net/net.dsl"]
     (projectSources project)
   forM_ (permutations sources) $ \order -> do
@@ -306,15 +329,14 @@ projects = do
   mixerCall <- right (parseCall "mixer")
   grounded <- right (instantiate (projectRules project) (Query [mixerCall] [] mempty))
   let forward = Galois.lower (relation grounded) (rootPurposes grounded)
-  audioShared <- right (parseUnsafeFile "props/audio/shared.nix")
-  netShared <- right (parseUnsafeFile "props/net/shared.nix")
-  equal "unsafe files lie beside their sources, each once" (Set.fromList [audioShared, netShared])
-    (requirementUnsafe forward)
+  equal "each block has its own place"
+    ["props/audio/audio.dsl:1:30", "props/audio/mixer.dsl:2:28", "props/net/net.dsl:1:44"]
+    (map (renderLocation . unsafeLocation) (Set.toAscList (requirementUnsafe forward)))
   equal "a rule nobody selects adds nothing" [] (conflicts forward)
   mixerName <- right (parseName "mixer")
   equal "a rule knows its location" (Just (Location "props/audio/mixer.dsl" 2 3))
     (ruleLocation (projectRules project) mixerName)
-  bare <- right (parse "x <= { unsafe(\"f.nix\") }")
+  bare <- right (parse "x <= {}")
   equal "text without a path has the source purposes" ["purposes:1:1"]
     (map (renderLocation . snd) (ruleLocations bare))
 
@@ -331,7 +353,7 @@ projects = do
     [source "a.dsl" ["a <= { b }"]]
   failure "a source named twice with different text" ["props/net/net.dsl: given twice with different text"]
     [net, net { sourceText = "" }]
-  failure "a source needs a name" ["a source needs a name"] [source "." []]
+  failure "a source needs a name" ["a source needs a name"] [source "" []]
   case loadProject [source "b.dsl" ["b <= {", "  p = }"]] of
     Left (SyntaxError err) ->
       unless ("b.dsl:2:7: unexpected" `isPrefixOf` show err) (fail ("syntax error: " ++ show err))

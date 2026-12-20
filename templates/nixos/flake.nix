@@ -7,21 +7,23 @@
   };
 
   outputs =
-    { nixpkgs, purposes, ... }:
+    inputs@{ nixpkgs, ... }:
     let
       system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      # The machine that evaluates this flake runs the compiler.
+      purposes = inputs.purposes.lib.forSystem system;
+      plan = purposes.compile {
+        from = [ ./props ];
+        select = [ ];
+      };
     in
     {
-      packages.${system}.purposes = purposes.lib.compiler pkgs;
+      packages.${system}.purposes = inputs.purposes.packages.${system}.default;
       nixosConfigurations.local = nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
           ./configuration.nix
-          (purposes.lib.module pkgs {
-            from = ./props;
-            select = [ ];
-          })
+          plan.module
         ];
       };
     };

@@ -9,18 +9,39 @@ let
   fails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
   fact = op: path: value: { inherit op path value; };
   plan =
-    roots:
+    select:
     compile {
-      inherit pkgs roots;
-      src = ./backend.dsl;
-      unsafe = name: ./unsafe + "/${name}";
+      from = [ ./backend ];
+      inherit select;
     };
   user = plan [ "user" ];
   bluetooth = plan [ "bluetooth" ];
-  empty = compile {
-    pkgs = throw "forced the compiler package set";
-    props = [ ./missing ];
-    purposes = [ ];
+  empty = plan [ ];
+  # What a home that is managed apart from the system asks of it.
+  home = compile {
+    from = [ ./mapped ];
+    select = [
+      "tools"
+      ''join("audio")''
+    ];
+    prefixes = {
+      system = [ ];
+      account = [
+        "test"
+        "accounts"
+        "alice"
+      ];
+      hm = [
+        "home-manager"
+        "users"
+        "alice"
+      ];
+    };
+    localRoot = [
+      "home-manager"
+      "users"
+      "alice"
+    ];
   };
   publish = facts: paths: (publicRequirements { inherit facts paths; }).facts;
   secret = [
@@ -58,6 +79,7 @@ let
       (fact "set" [ "a" "x" ] true)
       (fact "member" [ "a" "y" ] 3)
     ];
+    external = check home.external;
     published = check (
       builtins.filter (
         f:
@@ -80,10 +102,14 @@ let
   };
   misspelled = pkgs.testers.testBuildFailure (check [ (fact "set" [ "not a name" ] true) ]);
 in
-# Members follow the spelled calls, not their values, and no fact repeats.
+# Facts are grouped by path. Members follow the calls, not their values, and no fact repeats.
 assert
   user.facts == [
+    (fact "set" [ "test" "bluetooth" ] true)
     (fact "set" [ "test" "fonts" ] [ "a" "b" "a" ])
+    (fact "member" [ "test" "log" ] "b")
+    (fact "member" [ "test" "log" ] "z")
+    (fact "member" [ "test" "log" ] "m")
     (fact "set"
       [ "test" "packages" ]
       [
@@ -91,10 +117,6 @@ assert
         { ref = "pkgs.git"; }
       ]
     )
-    (fact "set" [ "test" "bluetooth" ] true)
-    (fact "member" [ "test" "log" ] "b")
-    (fact "member" [ "test" "log" ] "z")
-    (fact "member" [ "test" "log" ] "m")
   ];
 assert
   user.selected == [
@@ -102,7 +124,7 @@ assert
     "shared"
     "user"
   ];
-# An unsafe file is not a fact.
+# An unsafe module is not a fact.
 assert
   bluetooth.facts == [
     (fact "set" [ "test" "bluetooth" ] true)
@@ -110,6 +132,26 @@ assert
   ];
 assert bluetooth.selected == [ "bluetooth" ];
 assert empty.facts == [ ] && empty.selected == [ ];
+# The facts of the home itself, such as its packages, stay out.
+assert
+  lib.sort (a: b: a.path < b.path) (
+    publish home.external [
+      "test.bluetooth"
+      "test.accounts.alice.groups"
+    ]
+  ) == [
+    {
+      op = "member";
+      path = "test.accounts.alice.groups";
+      value = "audio";
+    }
+    {
+      op = "set";
+      path = "test.bluetooth";
+      value = true;
+    }
+  ];
+assert builtins.length home.external == 2;
 # Only the exact listed paths are published.
 assert
   publicRequirements { inherit (user) facts; } == {

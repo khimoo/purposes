@@ -1,13 +1,18 @@
-{ lib }:
+{ nixpkgs }:
 let
+  inherit (nixpkgs) lib;
   program =
-    name: main: pkgs:
+    name: main: extras: pkgs:
     pkgs.runCommand name { nativeBuildInputs = [ pkgs.ghc ]; } ''
       mkdir -p "$out/bin"
       ghc --make -Wall -Werror -i${../src} -outputdir build ${main} -o "$out/bin/${name}"
+      ${extras}
     '';
-  compiler = program "purposes" ../app/Main.hs;
-  checker = program "purposes-check" ../app/Check.hs;
+  compiler = program "purposes" ../app/Main.hs ''
+    mkdir -p "$out/libexec"
+    ghc --make -Wall -Werror -i${../src} -outputdir build -main-is Stage ${./Stage.hs} -o "$out/libexec/stage"
+  '';
+  checker = program "purposes-check" ../app/Check.hs "";
 
   # A package reference stays symbolic until the target module supplies pkgs.
   resolve =
@@ -169,71 +174,6 @@ let
       );
     };
 
-  # The DSL files of props, ordered by path and each once. An entry is a file,
-  # taken whatever its name, or a directory searched for *.dsl files. As in the
-  # compiler's loader, entries whose names start with a dot are skipped and no
-  # symbolic link is followed, so each unsafe module lies where its DSL file's
-  # path says.
-  sources =
-    props:
-    let
-      fail = path: why: throw "purposes: ${toString path}: ${why}";
-      walk =
-        directory:
-        let
-          entries = builtins.readDir directory;
-        in
-        lib.concatMap (
-          name:
-          let
-            path = directory + "/${name}";
-            type = entries.${name};
-          in
-          if lib.hasPrefix "." name then
-            [ ]
-          else if type == "directory" then
-            walk path
-          else if !lib.hasSuffix ".dsl" name then
-            [ ]
-          else if type == "regular" then
-            [ path ]
-          else
-            fail path "is a ${type}; a DSL file must be a regular file"
-        ) (builtins.attrNames entries);
-      given =
-        path:
-        let
-          type = if builtins.pathExists path then builtins.readFileType path else "missing";
-        in
-        if !builtins.isPath path then
-          throw "purposes: props must list paths, got a ${builtins.typeOf path}"
-        else if type == "directory" then
-          walk path
-        else if type == "regular" then
-          [ path ]
-        else if type == "missing" then
-          fail path "no such file or directory"
-        else
-          fail path "is a ${type}; give the file or directory it points to instead";
-    in
-    lib.attrValues (
-      lib.listToAttrs (
-        map (path: lib.nameValuePair (toString path) path) (lib.concatMap given (lib.toList props))
-      )
-    );
-
-  # Compiler arguments for the files from sources. Each file enters the store
-  # on its own, so the report depends on no other file, and keeps its original
-  # path as its name, which places its unsafe files.
-  sourceArguments = lib.concatMap (path: [
-    "--source"
-    (toString path)
-    (builtins.path {
-      inherit path;
-      name = "purposes-source.dsl";
-    })
-  ]);
-
   # No roots means no source discovery, compiler build or import from derivation.
   emptyReport = rec {
     sources = [ ];
@@ -250,145 +190,136 @@ let
     interior = forward;
   };
 
-  compile =
+  # Resolve destinations before combining selections. Keep the original source
+  # locations on the report for diagnostics, even after paths converge.
+  selection =
+    pkgs: sources:
     {
-      pkgs,
-      # DSL files and directories, as for sources.
-      props ? null,
-      # The calls to select, in DSL syntax.
-      purposes ? null,
-      # The single-file form: one DSL file, the calls to select, and optionally
-      # an attribute set or a function from each unsafe file name to its module.
-      src ? null,
-      roots ? null,
-      unsafe ? null,
+      select,
+      prefixes ? null,
     }:
     let
-      files = sources (if props != null then props else [ src ]);
-      selected = if purposes != null then purposes else roots;
+      args =
+        sources.arguments
+        ++ lib.optionals (prefixes != null) [
+          "--prefixes"
+          (builtins.toJSON prefixes)
+        ]
+        ++ select;
       output = pkgs.runCommand "purposes.json" { } ''
-        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs (sourceArguments files ++ selected)} > "$out"
+        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs args} > "$out"
       '';
-      report = if selected == [ ] then emptyReport else builtins.fromJSON (builtins.readFile output);
-      fact = f: f // { path = lib.splitString "." f.path; };
-
-      # A call as the DSL spells it.
-      spelled =
-        call:
-        let
-          literal =
-            value:
-            if builtins.isList value then
-              "[${lib.concatMapStringsSep ", " literal value}]"
-            else if builtins.isAttrs value then
-              value.ref
-            else
-              builtins.toJSON value;
-        in
-        if call.args == [ ] then
-          call.name
+      report =
+        if select == [ ] then
+          emptyReport
         else
-          "${call.name}(${lib.concatMapStringsSep ", " literal call.args})";
-      nodes = lib.sort (a: b: spelled a.call < spelled b.call) report.nodes;
-
-      # The report spells an unsafe file as the directory of the DSL file that
-      # names it, a slash and the name.
-      directories = lib.listToAttrs (
-        map (path: lib.nameValuePair (toString (dirOf path)) (dirOf path)) files
-      );
-      beside = location: directories.${dirOf location} + "/${baseNameOf location}";
-      lookup =
-        name:
-        if builtins.isFunction unsafe then
-          unsafe name
-        else if builtins.isAttrs unsafe then
-          unsafe.${name} or null
-        else
-          null;
-      resolve = location: if unsafe == null then beside location else lookup (baseNameOf location);
-
-      at = location: "${location.file}:${toString location.line}:${toString location.column}";
-      rulesWhere =
-        holds:
-        lib.concatStringsSep ", " (
-          lib.unique (map (node: "${node.call.name} at ${at node.location}") (builtins.filter holds report.nodes))
-        );
-      declaredBy = location: rulesWhere (node: builtins.elem location node.direct.unsafe);
-      problem =
-        location:
-        let
-          module = resolve location;
-          type = if builtins.pathExists module then builtins.readFileType module else "missing";
-          name = "unsafe(\"${baseNameOf location}\") of ${declaredBy location}";
-        in
-        if unsafe != null then
-          lib.optional (
-            module == null
-            || ((builtins.isPath module || builtins.isString module) && !builtins.pathExists module)
-          ) "no module for ${name}; pass unsafe as an attribute set or a function that maps each file name to an existing module"
-        else if type == "regular" then
-          [ ]
-        else if type == "missing" then
-          [ "${toString module} does not exist; ${name} names a file beside its DSL file" ]
-        else
-          [ "${toString module} is a ${type}; ${name} must name a regular file beside its DSL file" ];
-      problems = lib.concatMap problem report.forward.unsafe;
-      conflictMessage =
-        c:
-        "${c.path} from ${rulesWhere (node: builtins.any (f: f.path == c.path) node.direct.facts)}";
+          sources.restore (builtins.fromJSON (builtins.readFile output));
+      fact = f: {
+        inherit (f) op value;
+        path = f.segments;
+      };
     in
-    assert lib.assertMsg ((props == null) != (src == null)) "purposes: pass either props or src";
-    assert lib.assertMsg ((purposes == null) != (roots == null)) "purposes: pass either purposes or roots";
-    assert lib.assertMsg (unsafe == null || props == null)
-      "purposes: with props, each unsafe file is the one beside the DSL file that names it; unsafe applies only to src";
-    assert lib.assertMsg (builtins.isList selected) "purposes: select a list of calls";
     assert lib.assertMsg (
-      selected == [ ] || files != [ ]
+      builtins.isList select && builtins.all (s: builtins.isString s && !lib.hasPrefix "-" s) select
+    ) "purposes: select must list calls";
+    assert lib.assertMsg (
+      select == [ ] || sources.arguments != [ ]
     ) "purposes: no DSL files found for the selected calls";
-    assert lib.assertMsg (report.conflicts == [ ])
-      "purposes: conflicting requirements for ${lib.concatMapStringsSep "; " conflictMessage report.conflicts}";
-    assert lib.assertMsg (problems == [ ]) "purposes: ${lib.concatStringsSep "; " problems}";
     {
       inherit report;
-      # The facts of report.forward, in the order of the spelled calls that
-      # declare them and then of each call's report.
-      facts = map fact (
-        builtins.filter (f: builtins.elem f report.forward.facts) (
-          lib.unique (lib.concatMap (node: node.direct.facts) nodes)
-        )
-      );
-      # The names of the selected rules and the rules they call.
-      selected = lib.unique (lib.sort lib.lessThan (map (node: node.call.name) report.nodes));
-      # What to review: with a resolver its keys, otherwise the module paths.
-      unsafe = map (if unsafe == null then beside else baseNameOf) report.forward.unsafe;
-      module = {
-        imports =
-          lib.optional (report.forward.facts != [ ]) (moduleFor (map fact report.forward.facts))
-          ++ map resolve report.forward.unsafe;
-      };
+      selected = lib.unique (map (n: n.call.name) report.nodes);
+      facts = lib.unique (lib.concatMap (node: map fact node.direct.facts) report.nodes);
+      unsafe = report.forward.unsafe;
     };
 
-  module =
+  location = l: "${l.file}:${toString l.line}:${toString l.column}";
+  # A collision can involve different invocations of the compiler. Check the
+  # combined concrete paths before importing even the first hand-written module.
+  merge =
+    plans: group:
+    let
+      path = (builtins.head group).path;
+      atPath = node: builtins.any (f: f.segments == path) node.direct.facts;
+      origins = lib.concatMap (
+        p: map (n: "${n.call.name} at ${location n.location}") (builtins.filter atPath p.report.nodes)
+      ) plans;
+    in
+    builtins.addErrorContext "while combining ${lib.showOption path} from ${lib.concatStringsSep ", " origins}" (
+      combined group
+    );
+
+  compile =
     pkgs:
     {
       from,
-      select,
+      select ? null,
+      prefixes ? null,
+      selections ? null,
+      localRoot ? [ ],
     }:
-    (compile {
-      inherit pkgs;
-      props = from;
-      purposes = select;
-    }).module;
+    let
+      inputs = if selections == null then [ { inherit select prefixes; } ] else selections;
+      sources = import ./sources.nix {
+        inherit lib pkgs from;
+        stage = "${compiler pkgs}/libexec/stage";
+      };
+      raw = map (selection pkgs sources) inputs;
+      facts = lib.concatMap (merge raw) (grouped (lib.concatMap (p: p.facts) raw));
+      blocks = lib.unique (lib.concatMap (p: p.unsafe) raw);
+      load = sources.modules blocks;
+      withModule = block: block // { module = load block; };
+      plans = map (p: p // { unsafe = map withModule p.unsafe; }) raw;
+      isLocal = entry: lib.take (builtins.length localRoot) entry.path == localRoot;
+      relative = entry: lib.drop (builtins.length localRoot) entry.path;
+      partition = builtins.partition isLocal facts;
+      localFacts = map (f: f // { path = relative f; }) partition.right;
+      outside = builtins.filter (b: !isLocal b) blocks;
+      # A function also works for submodules using shorthandOnlyDefinesConfig.
+      place =
+        block:
+        let
+          path = relative block;
+          wrapper = {
+            key = builtins.toJSON [
+              (location block)
+              path
+            ];
+            _file = location block;
+            imports = [ block.module ];
+          };
+        in
+        if path == [ ] then wrapper else { config = lib.setAttrByPath path ({ ... }: wrapper); };
+    in
+    assert lib.assertMsg (
+      (select == null) != (selections == null) && (selections == null || prefixes == null)
+    ) "purposes: pass select with optional prefixes, or selections";
+    assert lib.assertMsg (
+      builtins.isList inputs
+      && builtins.isList localRoot
+      && builtins.all (s: builtins.isString s && s != "") localRoot
+    ) "purposes: selections must be a list and localRoot must be a path of attribute names";
+    assert lib.assertMsg (outside == [ ])
+      "purposes: cannot check external unsafe modules at ${
+        lib.concatMapStringsSep ", " location outside
+      }";
+    builtins.deepSeq facts {
+      inherit plans facts;
+      selected = lib.sort lib.lessThan (lib.unique (lib.concatMap (p: p.selected) plans));
+      external = partition.wrong;
+      unsafe = map withModule blocks;
+      module.imports =
+        lib.optional (localFacts != [ ]) (moduleFor localFacts) ++ map (b: place (withModule b)) blocks;
+    };
 in
 {
-  inherit
-    module
-    compiler
-    compile
-    moduleFor
-    publicRequirements
-    requirementsCheck
-    sources
-    sourceArguments
-    ;
+  inherit moduleFor publicRequirements requirementsCheck;
+  forSystem =
+    system:
+    let
+      pkgs = nixpkgs.legacyPackages.${system};
+    in
+    {
+      compiler = compiler pkgs;
+      compile = compile pkgs;
+    };
 }

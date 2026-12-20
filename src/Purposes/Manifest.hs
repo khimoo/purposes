@@ -11,17 +11,13 @@ module Purposes.Manifest
   , unmet
   ) where
 
-import Control.Monad (unless, void, when)
 import Data.Bifunctor (first)
-import Data.Char (chr, digitToInt)
-import Data.List (intercalate, nub, sortOn)
+import Data.List (intercalate, sortOn)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Purposes
-import qualified Text.Parsec as P
-import Text.Parsec ((<|>))
-import Text.Parsec.String (Parser)
+import Purposes.JSON (Json(..), parseJson)
 
 -- | No error carries a value from the manifest.
 data ManifestError
@@ -41,14 +37,11 @@ instance Show ManifestError where
 
 parseManifest :: Text -> Either ManifestError Requirements
 parseManifest text = do
-  json <- first malformed (P.parse (space *> jsonParser <* P.eof) "" (Text.unpack text))
+  json <- first (uncurry MalformedManifest) (parseJson text)
   requirements <- manifest json
   case conflicts requirements of
     [] -> Right requirements
     found -> Left (ConflictingManifest (map fst found))
-  where
-    malformed err = MalformedManifest (P.sourceLine position) (P.sourceColumn position)
-      where position = P.errorPos err
 
 -- | A required fact that the available requirements do not entail. The second
 -- case has some requirement at the same path.
@@ -62,17 +55,13 @@ unmet required available =
   | fact <- requirementFacts required
   , not (requirement fact `below` available)
   ]
-  ++ map (Unpublished . Unsafe) (Set.toAscList missingFiles)
+  ++ map (Unpublished . Unsafe) (Set.toAscList missingBlocks)
   where
-    missingFiles = Set.difference (requirementUnsafe required) (requirementUnsafe available)
+    missingBlocks = Set.difference (requirementUnsafe required) (requirementUnsafe available)
     published = map factPath (requirementFacts available)
     factPath (Assign path _) = Just path
     factPath (Member path _) = Just path
     factPath (Unsafe _) = Nothing
-
--- The JSON subset. A number with a fraction or exponent, and null, have no
--- counterpart among the DSL's values and fail to parse.
-data Json = Literal Value | Array [Json] | Object [(String, Json)]
 
 manifest :: Json -> Either ManifestError Requirements
 manifest (Object members) = case lookup "version" members of
@@ -104,49 +93,3 @@ factFrom at _ = invalid (at ++ " must be an object with exactly the keys op, pat
 
 invalid :: String -> Either ManifestError a
 invalid = Left . InvalidManifest
-
-space :: Parser ()
-space = P.skipMany (P.oneOf " \t\r\n")
-
-token :: Parser a -> Parser a
-token parser = parser <* space
-
-jsonParser :: Parser Json
-jsonParser = token (Literal . Text <$> string)
-  <|> token (Literal . Number <$> integer)
-  <|> token (Literal (Boolean True) <$ P.string "true")
-  <|> token (Literal (Boolean False) <$ P.string "false")
-  <|> Array <$> group '[' ']' jsonParser
-  <|> object
-  where
-    group open close item =
-      P.between (token (P.char open)) (token (P.char close)) (P.sepBy item (token (P.char ',')))
-
-    object = do
-      members <- group '{' '}' ((,) <$> token string <* token (P.char ':') <*> jsonParser)
-      let keys = map fst members
-      when (nub keys /= keys) (fail "duplicate key")
-      pure (Object members)
-
-    integer = do
-      sign <- P.option id (negate <$ P.char '-')
-      digits <- P.string "0" <|> ((:) <$> P.oneOf ['1' .. '9'] <*> P.many ascii)
-      P.notFollowedBy (P.oneOf ".eE" <|> ascii)
-      pure (sign (read digits))
-    ascii = P.oneOf ['0' .. '9']
-
-    string = P.between (P.char '"') (P.char '"') (P.many character)
-    character = P.satisfy (\char -> char >= ' ' && char /= '"' && char /= '\\')
-      <|> (P.char '\\' *> escape)
-    escape = P.oneOf "\"\\/"
-      <|> P.choice [value <$ P.char name | (name, value) <- zip "bfnrt" "\b\f\n\r\t"]
-      <|> (P.char 'u' *> (unit >>= codePoint))
-    unit = foldl (\value digit -> value * 16 + digitToInt digit) 0 <$> P.count 4 P.hexDigit
-    codePoint high
-      | high >= 0xD800 && high < 0xDC00 = do
-          void (P.string "\\u")
-          low <- unit
-          unless (low >= 0xDC00 && low < 0xE000) (fail "unpaired surrogate")
-          pure (chr (0x10000 + (high - 0xD800) * 0x400 + (low - 0xDC00)))
-      | high >= 0xDC00 && high < 0xE000 = fail "unpaired surrogate"
-      | otherwise = pure (chr high)

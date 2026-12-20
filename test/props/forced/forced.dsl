@@ -1,1 +1,5 @@
-forced <= { editor, unsafe("forced.nix") }
+forced <= { editor,
+  unsafe ```nix
+  import ./forced.nix
+  ```
+}

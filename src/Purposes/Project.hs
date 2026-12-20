@@ -1,9 +1,8 @@
 -- | Loads the rules of many DSL files into one namespace.
 --
 -- File and directory boundaries carry no meaning: a call resolves to a rule in
--- any source, and two definitions of one name are an error. The one exception
--- is @unsafe("f.nix")@, which names the file f.nix beside the source whose rule
--- names it.
+-- any source, and two definitions of one name are an error. An unsafe block
+-- keeps its place in its source, because a relative path in it starts there.
 module Purposes.Project
   ( Source(..)
   , LoadError(..)
@@ -30,8 +29,8 @@ import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
 import System.IO (IOMode(ReadMode), hSetEncoding, utf8, withFile)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 
--- | A source's name is its path. Locations and unsafe files use the name, so
--- the text may come from elsewhere, such as a copy in the Nix store.
+-- | A source's name is its path, reported exactly as given. The text may come
+-- from elsewhere, such as a copy in the Nix store.
 data Source = Source
   { sourceName :: FilePath
   , sourceText :: Text
@@ -54,8 +53,7 @@ data Kind = Missing | Link | Directory | File
 -- | Lists the sources under the given paths, normalized, sorted and each once.
 -- A given file is a source whatever its name. A given directory contributes
 -- every @.dsl@ file below it. Entries whose names start with a dot are skipped.
--- No symbolic link is followed, so a source and its unsafe files lie where its
--- path says: a link given as a path, or found as a @.dsl@ entry, is an error,
+-- No symbolic link is followed, so a source lies where its path says: a link given as a path, or found as a @.dsl@ entry, is an error,
 -- and other links in a directory are ignored.
 collectSources :: [FilePath] -> IO (Either LoadError [FilePath])
 collectSources paths =
@@ -102,6 +100,22 @@ kindOf path = do
     Right True -> pure (Right Link)
     Right False -> Right . (\directory -> if directory then Directory else File) <$> doesDirectoryExist (onDisk path)
 
+-- | Removes empty and @.@ segments and folds each @..@ into the segment before
+-- it without reading the file system, as Nix does for path values. The current
+-- directory becomes the empty path.
+normalizePath :: FilePath -> FilePath
+normalizePath path = root ++ intercalate "/" (reverse (foldl step [] (splitSlashes path)))
+  where
+    absolute = take 1 path == "/"
+    root = if absolute then "/" else ""
+    step kept segment | segment `elem` ["", "."] = kept
+    step (previous : kept) ".." | previous /= ".." = kept
+    step [] ".." | absolute = []
+    step kept segment = segment : kept
+    splitSlashes text = case break (== '/') text of
+      (segment, []) -> [segment]
+      (segment, _ : rest) -> segment : splitSlashes rest
+
 -- | 'normalizePath' writes the current directory as the empty path.
 onDisk :: FilePath -> FilePath
 onDisk "" = "."
@@ -139,7 +153,7 @@ instance Show ProjectError where
 
 data Project = Project
   { projectSources :: [FilePath]
-  -- ^ The normalized source names in ascending order.
+  -- ^ The source names in ascending order.
   , projectParsed :: Parsed
   -- ^ The rules of every source, ordered by source name and then position.
   , projectRules :: Validated
@@ -156,11 +170,9 @@ loadProject given = do
   pure (Project (Map.keys sources) parsed rules)
   where
     add sources (Source name text)
-      | null key = Left UnnamedSource
-      | maybe False (/= text) (Map.lookup key sources) = Left (ConflictingSource key)
-      | otherwise = Right (Map.insert key text sources)
-      where
-        key = normalizePath name
+      | null name = Left UnnamedSource
+      | maybe False (/= text) (Map.lookup name sources) = Left (ConflictingSource name)
+      | otherwise = Right (Map.insert name text sources)
 
 located :: Parsed -> ValidationError -> ProjectError
 located parsed err = DefinitionError (sort (concatMap at (concerned err))) err
