@@ -1,18 +1,13 @@
 { nixpkgs }:
 let
   inherit (nixpkgs) lib;
-  program =
-    name: main: extras: pkgs:
-    pkgs.runCommand name { nativeBuildInputs = [ pkgs.ghc ]; } ''
-      mkdir -p "$out/bin"
-      ghc --make -Wall -Werror -i${../src} -outputdir build ${main} -o "$out/bin/${name}"
-      ${extras}
+  compiler =
+    pkgs:
+    pkgs.runCommand "purposes" { nativeBuildInputs = [ pkgs.ghc ]; } ''
+      mkdir -p "$out/bin" "$out/libexec"
+      ghc --make -Wall -Werror -i${../src} -outputdir build ${../app/Main.hs} -o "$out/bin/purposes"
+      ghc --make -Wall -Werror -i${../src} -outputdir build -main-is Stage ${./Stage.hs} -o "$out/libexec/stage"
     '';
-  compiler = program "purposes" ../app/Main.hs ''
-    mkdir -p "$out/libexec"
-    ghc --make -Wall -Werror -i${../src} -outputdir build -main-is Stage ${./Stage.hs} -o "$out/libexec/stage"
-  '';
-  checker = program "purposes-check" ../app/Check.hs "";
 
   # A package reference stays symbolic until the target module supplies pkgs.
   resolve =
@@ -26,29 +21,13 @@ let
     else
       throw "purposes: invalid package reference";
 
-  # The facts by path, so that each group concerns one option.
-  grouped =
-    facts:
-    builtins.attrValues (
-      lib.groupBy (
-        f:
-        assert lib.assertMsg (
-          builtins.elem f.op [
-            "set"
-            "member"
-          ]
-          && f.path != [ ]
-        ) "purposes: invalid fact";
-        builtins.toJSON f.path
-      ) facts
-    );
-
-  # The combined requirement of one path: its exact value, or its members.
+  # Nix concatenates list definitions. Emit a single value for each concrete
+  # option, even when different keys in the DSL denote that option.
   combined =
-    facts:
+    settings:
     let
-      inherit (builtins.head facts) path;
-      values = op: lib.unique (map (f: f.value) (builtins.filter (f: f.op == op) facts));
+      inherit (builtins.head settings) path;
+      values = op: lib.unique (map (s: s.value) (builtins.filter (s: s.op == op) settings));
       exact = values "set";
       members = values "member";
       first = builtins.head exact;
@@ -56,31 +35,19 @@ let
         members == [ ] || (builtins.isList first && builtins.all (x: builtins.elem x first) members);
     in
     if exact == [ ] then
-      map (value: {
+      {
+        inherit path;
         op = "member";
-        inherit path value;
-      }) members
+        value = members;
+      }
     else if builtins.length exact == 1 && compatible then
-      [
-        {
-          op = "set";
-          inherit path;
-          value = first;
-        }
-      ]
+      {
+        inherit path;
+        op = "set";
+        value = first;
+      }
     else
       throw "purposes: conflicting requirements for ${lib.showOption path}";
-
-  # Nix concatenates repeated list definitions. Emit one definition per path,
-  # including when several independently compiled selections share that path.
-  definition =
-    pkgs: facts:
-    let
-      requirements = combined facts;
-      first = builtins.head requirements;
-      value = if first.op == "set" then first.value else map (f: f.value) requirements;
-    in
-    lib.setAttrByPath first.path (resolve pkgs value);
 
   # Package references and strings that carry store paths have no meaning outside
   # their package set.
@@ -91,270 +58,216 @@ let
     || (builtins.isString value && !builtins.hasContext value)
     || (builtins.isList value && builtins.all portable value);
 
-  # The JSON form of facts that Purposes.Manifest reads.
-  manifest =
-    facts:
-    let
-      dotted =
-        path:
-        assert lib.assertMsg (builtins.all (
-          name: builtins.isString name && name != "" && !lib.hasInfix "." name
-        ) path) "purposes: ${lib.showOption path} has no dotted spelling";
-        lib.concatStringsSep "." path;
-    in
-    {
-      version = 1;
-      facts = map (
-        f:
-        assert lib.assertMsg (portable f.value)
-          "purposes: ${lib.showOption f.path}: a requirement shared between configurations holds only booleans, integers, strings and lists of these";
-        {
-          inherit (f) op value;
-          path = dotted f.path;
-        }
-      ) (lib.concatMap combined (grouped facts));
-    };
-
-  # The facts at the listed dotted paths, ready for builtins.toJSON.
-  publicRequirements =
-    {
-      facts,
-      paths ? [ ],
-    }:
-    assert lib.assertMsg (
-      builtins.isList paths && builtins.all builtins.isString paths
-    ) "purposes: paths must list dotted option paths";
-    manifest (builtins.filter (f: builtins.elem (lib.concatStringsSep "." f.path) paths) facts);
-
-  # A program that takes the path of a manifest and succeeds when the manifest
-  # covers facts. Without facts it reads nothing and builds no checker.
-  requirementsCheck =
-    { pkgs, facts }:
-    if facts == [ ] then
-      pkgs.writeShellScript "purposes-requirements-check" "exit 0"
-    else
-      let
-        required = pkgs.writeText "purposes-required.json" (builtins.toJSON (manifest facts));
-        check = "${checker pkgs}/bin/purposes-check ${required}";
-      in
-      pkgs.writeTextFile {
-        name = "purposes-requirements-check";
-        executable = true;
-        text = ''
-          #!${pkgs.runtimeShell}
-          exec ${check} "$@"
-        '';
-        # Requirements cover themselves, so this fails only if they are invalid.
-        checkPhase = "${check} ${required}";
-      };
-
   moduleFor =
-    facts:
+    settings:
     { config, pkgs, ... }:
     let
+      option = s: lib.setAttrByPath s.path (resolve pkgs s.value);
       check =
-        f:
+        s:
         let
-          actual = lib.attrByPath f.path null config;
-          expected = resolve pkgs f.value;
+          actual = lib.attrByPath s.path null config;
+          expected = resolve pkgs s.value;
         in
         {
           assertion =
-            if f.op == "member" then
-              builtins.isList actual && builtins.elem expected actual
+            if s.op == "member" then
+              builtins.isList actual && builtins.all (member: builtins.elem member actual) expected
             else
               actual == expected;
-          message = "purposes: ${lib.showOption f.path} failed ${f.op}";
+          message = "purposes: ${lib.showOption s.path} failed ${s.op}";
         };
     in
     {
-      config = lib.mkMerge (
-        (map (definition pkgs) (grouped facts))
-        ++ [
-          { assertions = map check facts; }
-        ]
-      );
-    };
-
-  # No roots means no source discovery, compiler build or import from derivation.
-  emptyReport = rec {
-    sources = [ ];
-    roots = [ ];
-    candidates = [ ];
-    nodes = [ ];
-    rules = [ ];
-    conflicts = [ ];
-    satisfied = [ ];
-    closure = [ ];
-    forward = {
-      facts = [ ];
-      unsafe = [ ];
-    };
-    interior = forward;
-  };
-
-  # The values of free variables for the compiler. An attribute set is a path only
-  # if path is its one attribute, so that a derivation never passes for one.
-  # toJSON would also accept floats, null, Nix paths and derivations.
-  arguments =
-    args:
-    let
-      component = s: builtins.isString s && s != "" && !builtins.hasContext s;
-      isPath =
-        value:
-        builtins.isAttrs value
-        && builtins.attrNames value == [ "path" ]
-        && builtins.isList value.path
-        && builtins.all component value.path;
-      check =
-        name: value:
-        lib.assertMsg (isPath value || portable value)
-          "purposes: args.${name} must be a boolean, an integer, a string without store paths, a list of these, or { path = [ ... ]; } with nonempty names";
-    in
-    assert lib.assertMsg (builtins.isAttrs args) "purposes: args must be an attribute set";
-    assert builtins.all (name: check name args.${name}) (builtins.attrNames args);
-    builtins.toJSON args;
-
-  # Resolve destinations before combining selections. Keep the original source
-  # locations on the report for diagnostics, even after paths converge.
-  selection =
-    pkgs: sources:
-    {
-      select,
-      args ? { },
-    }:
-    let
-      commandLine =
-        sources.arguments
-        ++ [
-          "--args"
-          (arguments args)
-        ]
-        ++ select;
-      output = pkgs.runCommand "purposes.json" { } ''
-        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs commandLine} > "$out"
-      '';
-      report =
-        if select == [ ] then
-          emptyReport
-        else
-          sources.restore (builtins.fromJSON (builtins.readFile output));
-      fact = f: {
-        inherit (f) op value;
-        path = f.segments;
-      };
-    in
-    assert lib.assertMsg (
-      builtins.isList select && builtins.all (s: builtins.isString s && !lib.hasPrefix "-" s) select
-    ) "purposes: select must list calls";
-    assert lib.assertMsg (
-      select == [ ] || sources.arguments != [ ]
-    ) "purposes: no DSL files found for the selected calls";
-    {
-      inherit report;
-      selected = lib.unique (map (n: n.call.name) report.nodes);
-      facts = lib.unique (lib.concatMap (node: map fact node.direct.facts) report.nodes);
-      unsafe = report.forward.unsafe;
+      config = lib.mkMerge (map option settings ++ [ { assertions = map check settings; } ]);
     };
 
   location = l: "${l.file}:${toString l.line}:${toString l.column}";
-  # A collision can involve different invocations of the compiler. Check the
-  # combined concrete paths before importing even the first hand-written module.
-  merge =
-    plans: group:
+
+  unsafeModule =
+    load: block:
     let
-      path = (builtins.head group).path;
-      atPath = node: builtins.any (f: f.segments == path) node.direct.facts;
-      origins = lib.concatMap (
-        p: map (n: "${n.call.name} at ${location n.location}") (builtins.filter atPath p.report.nodes)
-      ) plans;
+      # Keep concrete values out of the generated source file.
+      apply =
+        function: value:
+        if lib.isFunction function then
+          function value
+        else
+          throw "purposes: the unsafe block at ${location block} must accept ${toString (builtins.length block.args)} values";
+      wrapper = {
+        key = builtins.toJSON [
+          (location block)
+          block.path
+          block.args
+        ];
+        _file = location block;
+        imports = [ (lib.foldl' apply (load block) block.args) ];
+      };
     in
-    builtins.addErrorContext "while combining ${lib.showOption path} from ${lib.concatStringsSep ", " origins}" (
-      combined group
-    );
+    # A function also works for submodules using shorthandOnlyDefinesConfig.
+    if block.path == [ ] then
+      wrapper
+    else
+      { config = lib.setAttrByPath block.path ({ ... }: wrapper); };
+
+  homeRoot = user: [
+    "home-manager"
+    "users"
+    user
+  ];
+
+  # A scope consumes the leading arguments, a machine first, and places the
+  # option or block below a root on that machine.
+  scopes = {
+    nixos = {
+      arity = 1;
+      root = _: [ ];
+    };
+    home = {
+      arity = 2;
+      root = args: homeRoot (builtins.elemAt args 1);
+    };
+    account = {
+      arity = 2;
+      root = args: [
+        "users"
+        "users"
+        (builtins.elemAt args 1)
+      ];
+    };
+  };
+
+  target =
+    name: args:
+    let
+      scope = scopes.${name} or (throw "purposes: unknown scope ${name}");
+    in
+    assert lib.assertMsg (
+      builtins.length args >= scope.arity
+      && builtins.all (v: builtins.isString v && v != "") (lib.take scope.arity args)
+    ) "purposes: ${name} expects ${toString scope.arity} nonempty string arguments";
+    {
+      machine = builtins.head args;
+      root = scope.root args;
+      rest = lib.drop scope.arity args;
+    };
+
+  placeSetting =
+    s:
+    let
+      segments = lib.splitString "." s.option;
+      place = target (builtins.head segments) s.args;
+      option = builtins.tail segments;
+    in
+    assert lib.assertMsg (
+      place.rest == [ ] && option != [ ]
+    ) "purposes: invalid option or argument count for ${s.option}";
+    {
+      inherit (s) op value;
+      inherit (place) machine;
+      path = place.root ++ option;
+    };
+
+  placeBlock =
+    block:
+    let
+      place = target block.scope block.args;
+    in
+    assert lib.assertMsg (portable place.rest)
+      "purposes: cannot pass package references to unsafe at ${location block}";
+    block
+    // {
+      inherit (place) machine;
+      path = place.root;
+      args = place.rest;
+    };
+
+  checkInputs =
+    value:
+    if builtins.isAttrs value then
+      !(value ? outPath) && !(value ? __toString) && builtins.all checkInputs (builtins.attrValues value)
+    else
+      portable value;
 
   compile =
     pkgs:
     {
       from,
-      select ? null,
-      args ? { },
-      selections ? null,
-      localRoot ? [ ],
+      facts ? { },
     }:
     let
-      inputs = if selections == null then [ { inherit select args; } ] else selections;
       sources = import ./sources.nix {
         inherit lib pkgs from;
         stage = "${compiler pkgs}/libexec/stage";
       };
-      raw = map (selection pkgs sources) inputs;
-      facts = lib.concatMap (merge raw) (grouped (lib.concatMap (p: p.facts) raw));
-      blocks = lib.unique (lib.concatMap (p: p.unsafe) raw);
-      load = sources.modules blocks;
-      # The generated file stays free of values, which Nix passes as arguments.
-      apply =
-        block:
-        lib.foldl' (
-          function: value:
-          if lib.isFunction function then
-            function value
-          else
-            throw "purposes: the unsafe block at ${location block} must be a function of its ${toString (builtins.length block.args)} values"
-        ) (load block) block.args;
-      withModule = block: block // { module = apply block; };
-      plans = map (p: p // { unsafe = map withModule p.unsafe; }) raw;
-      isLocal = entry: lib.take (builtins.length localRoot) entry.path == localRoot;
-      relative = entry: lib.drop (builtins.length localRoot) entry.path;
-      partition = builtins.partition isLocal facts;
-      localFacts = map (f: f // { path = relative f; }) partition.right;
-      outside = builtins.filter (b: !isLocal b) blocks;
-      # Values exist before the target supplies pkgs, so none can name a package.
-      symbolic = builtins.filter (b: !portable b.args) blocks;
-      # A function also works for submodules using shorthandOnlyDefinesConfig.
-      place =
-        block:
+      commandLine = sources.arguments ++ [
+        "--facts"
+        (builtins.toJSON facts)
+      ];
+      output = pkgs.runCommand "purposes.json" { } ''
+        ${compiler pkgs}/bin/purposes ${lib.escapeShellArgs commandLine} > "$out"
+      '';
+      report = builtins.fromJSON (builtins.readFile output);
+      forward =
+        if sources.arguments == [ ] then
+          {
+            settings = [ ];
+            unsafe = [ ];
+          }
+        else
+          report.forward;
+      byMachine = convert: items: lib.groupBy (item: item.machine) (map convert items);
+      settings = byMachine placeSetting forward.settings;
+      blocks = byMachine (b: placeBlock (sources.locate b)) forward.unsafe;
+      mergeAt =
+        machine: entries:
         let
-          path = relative block;
-          wrapper = {
-            key = builtins.toJSON [
-              (location block)
-              path
-              block.args
-            ];
-            _file = location block;
-            imports = [ block.module ];
-          };
+          path = (builtins.head entries).path;
+          matches =
+            s:
+            let
+              item = placeSetting s;
+            in
+            item.machine == machine && item.path == path;
+          origins = builtins.filter (n: builtins.any matches n.direct.settings) report.nodes;
+          describe = n: "${n.call.name} at ${location (sources.locate n.location)}";
         in
-        if path == [ ] then wrapper else { config = lib.setAttrByPath path ({ ... }: wrapper); };
+        builtins.addErrorContext "while combining ${machine}.${lib.showOption path} from ${lib.concatMapStringsSep ", " describe origins}" (
+          combined entries
+        );
+      merged = lib.mapAttrs (
+        machine: entries:
+        map (mergeAt machine) (builtins.attrValues (lib.groupBy (e: builtins.toJSON e.path) entries))
+      ) settings;
+      project =
+        machine: root:
+        let
+          size = builtins.length root;
+          relative =
+            entry:
+            assert lib.assertMsg (
+              lib.take size entry.path == root
+            ) "purposes: ${machine} has requirements outside ${lib.showOption root}";
+            entry // { path = lib.drop size entry.path; };
+          options = map relative (merged.${machine} or [ ]);
+          modules = map relative (blocks.${machine} or [ ]);
+          load = sources.modules modules;
+        in
+        builtins.deepSeq [ options modules ] {
+          imports = lib.optional (options != [ ]) (moduleFor options) ++ map (unsafeModule load) modules;
+        };
     in
-    assert lib.assertMsg (
-      (select == null) != (selections == null) && (selections == null || args == { })
-    ) "purposes: pass select with optional args, or selections";
-    assert lib.assertMsg (
-      builtins.isList inputs
-      && builtins.isList localRoot
-      && builtins.all (s: builtins.isString s && s != "") localRoot
-    ) "purposes: selections must be a list and localRoot must be a path of attribute names";
-    assert lib.assertMsg (outside == [ ])
-      "purposes: cannot check external unsafe modules at ${
-        lib.concatMapStringsSep ", " location outside
-      }";
-    assert lib.assertMsg (symbolic == [ ])
-      "purposes: cannot pass a package reference to the unsafe modules at ${
-        lib.concatMapStringsSep ", " location symbolic
-      }; use the pkgs argument of each module";
-    builtins.deepSeq facts {
-      inherit plans facts;
-      selected = lib.sort lib.lessThan (lib.unique (lib.concatMap (p: p.selected) plans));
-      external = partition.wrong;
-      unsafe = map withModule blocks;
-      module.imports =
-        lib.optional (localFacts != [ ]) (moduleFor localFacts) ++ map (b: place (withModule b)) blocks;
-    };
+    assert lib.assertMsg (builtins.isAttrs facts && checkInputs facts)
+      "purposes: facts must be nested attribute sets of strings without store paths, integers, booleans or lists of these";
+    builtins.deepSeq merged (
+      builtins.deepSeq blocks {
+        nixos = machine: project machine [ ];
+        standalone = machine: user: project machine (homeRoot user);
+      }
+    );
+
 in
 {
-  inherit moduleFor publicRequirements requirementsCheck;
   forSystem =
     system:
     let

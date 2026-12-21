@@ -12,10 +12,8 @@
       system = "x86_64-linux";
       # The machine that evaluates this flake runs the compiler.
       purposes = inputs.purposes.lib.forSystem system;
-      plan = purposes.compile {
-        from = [ ./props ];
-        select = [ ];
-      };
+      # The DSL files hold the selection.
+      plan = purposes.compile { from = [ ./props ]; };
     in
     {
       packages.${system}.purposes = inputs.purposes.packages.${system}.default;
@@ -23,7 +21,8 @@
         inherit system;
         modules = [
           ./configuration.nix
-          plan.module
+          # Rules that use home.* also need Home Manager's NixOS module here.
+          (plan.nixos "local")
         ];
       };
     };

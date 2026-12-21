@@ -12,7 +12,6 @@ module Purposes.Project
   , ProjectError(..)
   , Project
   , projectSources
-  , projectParsed
   , projectRules
   , loadProject
   ) where
@@ -53,8 +52,9 @@ data Kind = Missing | Link | Directory | File
 -- | Lists the sources under the given paths, normalized, sorted and each once.
 -- A given file is a source whatever its name. A given directory contributes
 -- every @.dsl@ file below it. Entries whose names start with a dot are skipped.
--- No symbolic link is followed, so a source lies where its path says: a link given as a path, or found as a @.dsl@ entry, is an error,
--- and other links in a directory are ignored.
+-- No symbolic link is followed, so a source lies where its path says. A link
+-- given as a path or found as a @.dsl@ entry is an error, and other links in a
+-- directory are ignored.
 collectSources :: [FilePath] -> IO (Either LoadError [FilePath])
 collectSources paths =
   fmap (Set.toAscList . Set.fromList . concat) . sequence <$> traverse (given . normalizePath) paths
@@ -154,20 +154,19 @@ instance Show ProjectError where
 data Project = Project
   { projectSources :: [FilePath]
   -- ^ The source names in ascending order.
-  , projectParsed :: Parsed
-  -- ^ The rules of every source, ordered by source name and then position.
   , projectRules :: Validated
   }
 
 -- | Parses each source and validates their rules as one namespace. The result
 -- does not depend on the order of the sources. A source given twice with the
 -- same name and text counts once.
-loadProject :: [Source] -> Either ProjectError Project
-loadProject given = do
+loadProject :: [(Call Text, Value)] -> [Source] -> Either ProjectError Project
+loadProject facts given = do
   sources <- foldM add Map.empty given
-  parsed <- first SyntaxError (mconcat <$> traverse (uncurry parseSource) (Map.toAscList sources))
+  files <- first SyntaxError (mconcat <$> traverse (uncurry parseSource) (Map.toAscList sources))
+  let parsed = files <> factDeclarations facts
   rules <- first (located parsed) (validate parsed)
-  pure (Project (Map.keys sources) parsed rules)
+  pure (Project (Map.keys sources) rules)
   where
     add sources (Source name text)
       | null name = Left UnnamedSource
@@ -178,10 +177,10 @@ located :: Parsed -> ValidationError -> ProjectError
 located parsed err = DefinitionError (sort (concatMap at (concerned err))) err
   where
     at name = [location | (defined, location) <- ruleLocations parsed, defined == name]
+    concerned (ConflictingFact _ _ _) = []
     concerned (DuplicateRule name) = [name]
     concerned (DuplicateParameter name _) = [name]
     concerned (ReservedRule name) = [name]
     concerned (ReservedParameter name _) = [name]
     concerned (InvalidRule name _) = [name]
     concerned (RuleCycle names) = names
-    concerned (MixedArgument name _ _ _) = [name]

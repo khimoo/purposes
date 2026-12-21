@@ -1,10 +1,12 @@
-editor <= { test.packages = [pkgs.hello, pkgs.git], test.fonts = ["a", "b", "a"] }
-desktop <= { editor, test.fonts has "b" }
-other <= { test.fonts has "c" }
-bluetooth <= {
-  test.bluetooth = true,
-  test.fonts has "a",
-  unsafe ```nix
+editor(m) <= {
+  nixos.test.packages(m) = [pkgs.hello, pkgs.git],
+  nixos.test.fonts(m) = ["a", "b", "a"]
+}
+desktop(m) <= { editor(m), nixos.test.fonts(m) has "b" }
+bluetooth(m) <= {
+  nixos.test.bluetooth(m) = true,
+  nixos.test.fonts(m) has "a",
+  nixos.unsafe(m) ```nix
     { lib, ... }:
     {
       test.log = [ "bluetooth" ];
@@ -13,9 +15,9 @@ bluetooth <= {
     }
   ```
 }
-forced <= {
-  editor,
-  unsafe ```nix
+forced(m) <= {
+  editor(m),
+  nixos.unsafe(m) ```nix
     { lib, ... }:
     {
       test.log = [ "forced" ];
@@ -23,5 +25,8 @@ forced <= {
     }
   ```
 }
-shared(name) <= { test.bluetooth = true, test.log has name }
-user <= { shared("z"), shared("b"), test.log has "m", test.fonts has "b", editor }
+select {
+  editor(office),
+  desktop(office),
+  forced(overridden)
+}

@@ -26,27 +26,23 @@ def output(*args, cwd=HERE):
 
 def failure(args, message, cwd=HERE):
     result = run(*args, cwd=cwd)
-    assert result.returncode != 0 and not result.stdout, result
-    assert message in result.stderr, result.stderr
+    assert result.returncode != 0 and not result.stdout, (args, result)
+    assert message in result.stderr, (message, result.stderr)
     return result.stderr
-
-
-def rejected(file, args, message):
-    failure([file, *args], message)
 
 
 def call(name, *args):
     return {"name": name, "args": list(args)}
 
 
-def fact(op, path, value, segments=None):
-    return {"op": op, "path": path, "segments": segments or path.split("."), "value": value}
+def setting(op, option, args, value):
+    return {"op": op, "option": option, "args": args, "value": value}
 
 
-def block(file, line, column, code, path=(), args=()):
+def block(file, line, column, code, scope="nixos", args=("box",)):
     return {
         "file": str(file), "line": line, "column": column,
-        "path": list(path), "args": list(args), "code": code,
+        "scope": scope, "args": list(args), "code": code,
     }
 
 
@@ -54,398 +50,308 @@ def places(entries):
     return [(entry["file"], entry["line"], entry["column"]) for entry in entries]
 
 
-def leaves(facts=(), unsafe=()):
-    return {"facts": list(facts), "unsafe": list(unsafe)}
+def requirements(settings=(), unsafe=()):
+    return {"settings": list(settings), "unsafe": list(unsafe)}
+
+
+def have(*settings):
+    return [arg for item in settings for arg in ("--have", item)]
+
+
+def by_name(report):
+    return {node["call"]["name"]: node for node in report["nodes"]}
 
 
 def main():
-    example = HERE.parent / "examples" / "purposes.dsl"
-    development = 'development("Iosevka")'
-    ssh_facts = (
-        "--have", "services.ssh.enable = true",
-        "--have", "22 in services.ssh.ports",
-        "--have", "firewall.ports has 22",
-    )
-    ssh_leaves = [
-        fact("set", "services.ssh.enable", True),
-        fact("member", "firewall.ports", 22),
-        fact("member", "services.ssh.ports", 22),
-    ]
-    terminal = fact("set", "terminal.font", "Iosevka")
-    editor = fact("member", "environment.systemPackages", {"ref": "pkgs.neovim"})
-
-    report = output(example, development, "--candidate", "sync", *ssh_facts)
-    assert report["forward"] == leaves([ssh_leaves[0], terminal, editor, *ssh_leaves[1:]])
-    assert report["satisfied"] == [call("ssh", 22)]
-    nodes = {node["call"]["name"]: node for node in report["nodes"]}
-    assert nodes["development"]["calls"] == [
-        call("editor"), call("terminal", "Iosevka"), call("ssh", 22),
-    ]
-    assert nodes["development"]["direct"] == leaves()
-    assert nodes["sync"]["calls"] == [call("ssh", 22)]
-    sync = fact("set", "services.rsyncd.enable", True)
-    assert nodes["sync"]["direct"] == leaves([sync])
-    assert nodes["sync"]["leaves"] == leaves([sync, *ssh_leaves])
-
-    full = output(
-        example, development, "sync", *ssh_facts,
-        "--have", 'services.rsyncd.enable = true',
-        "--have", 'terminal.font = "Iosevka"',
-        "--have", "pkgs.neovim in environment.systemPackages",
-    )
-    assert full["forward"] == leaves([sync, *report["forward"]["facts"]])
-    assert full["satisfied"] == [
-        call("development", "Iosevka"), call("editor"), call("ssh", 22),
-        call("sync"), call("terminal", "Iosevka"),
-    ]
-
-    candidate_only = output(
-        example, "editor", "--candidate", "sync", *ssh_facts,
-    )
-    assert candidate_only["satisfied"] == [call("ssh", 22)]
-    assert candidate_only["forward"] == leaves([editor])
-    assert output(example, "sync")["satisfied"] == []
-
-    candidate_only = output(example, "--candidate", "editor")
-    assert candidate_only["roots"] == []
-    assert candidate_only["forward"] == leaves()
-    assert [node["call"] for node in candidate_only["nodes"]] == [call("editor")]
-
-    fonts = output(
-        example, 'fonts("Iosevka")',
-        "--have", 'fonts.monospace = ["Iosevka", "Noto Sans Mono"]',
-    )
-    assert fonts["forward"] == leaves([fact("set", "fonts.monospace", ["Iosevka", "Noto Sans Mono"])])
-    assert fonts["satisfied"] == [call("fonts", "Iosevka")]
-    assert output(
-        example, 'fonts("Iosevka")', "--have", 'fonts.monospace = ["Noto Sans Mono", "Iosevka"]',
-    )["satisfied"] == []
-
-    rejected(example, ["missing"], "undefined call")
-    rejected(example, ["ssh"], "arity error")
-    rejected(example, ["editor", "--candidate", "missing"], "undefined call")
-    rejected(example, ["editor", "--have", "a.b has x"], "unbound parameter")
-    rejected(example, ["editor", "--have", 'assume("display")'], "unexpected")
-
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "test.dsl"
-        source.write_text(
-            'a(x,y)<={b(x),b(y),n has -14, n has 3}\n'
-            'b(t) <= { p . q = t,}\n'
-            'unused <= {}\n',
-            encoding="utf-8",
-        )
-        report = output(
-            source, 'a("tab\\t雪",false)', "b(false)", "--candidate", "unused",
-            "--have", 'p.q = "tab\\t雪"', "--have", "p.q = false",
-            "--have", "n has -14",
-        )
-        calls = [node["call"] for node in report["nodes"]]
-        assert calls == [call("a", "tab\t雪", False), call("b", "tab\t雪"), call("b", False), call("unused")]
-        assert report["satisfied"] == [call("b", "tab\t雪"), call("b", False), call("unused")]
-        assert report["forward"] == leaves(
-            [fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False),
-             fact("member", "n", -14), fact("member", "n", 3)],
-        )
-
-        assert report["conflicts"] == [{"path": "p.q", "values": [r'"tab\u0009雪"', "false"]}]
-        assert report["closure"] == calls
-        assert report["interior"] == leaves([fact("set", "p.q", "tab\t雪"), fact("set", "p.q", False)])
-
-        source.write_text(
-            'exact(x) <= { p = [x, [], [1, pkgs.a], x] }\n'
-            'wants <= { p has "x" }\n'
-            'nested <= { [1, pkgs.a] in p }\n'
-            'extra <= { p has 2 }\n',
-            encoding="utf-8",
-        )
-        exact = fact("set", "p", ["x", [], [1, {"ref": "pkgs.a"}], "x"])
-        report = output(
-            source, 'exact("x")', "--candidate", "wants", "--candidate", "nested",
-            "--have", 'p = ["x", [], [1, pkgs.a], "x"]', "--have", 'p has "x"',
-        )
-        assert report["forward"] == leaves([exact])
-        assert report["interior"] == report["forward"]
-        assert report["satisfied"] == [call("exact", "x"), call("nested"), call("wants")]
-        assert report["conflicts"] == []
-        member_only = output(source, "--candidate", 'exact("x")', "--candidate", "wants", "--have", 'p has "x"')
-        assert member_only["satisfied"] == [call("wants")]
-
-        report = output(source, 'exact("y")', "extra", "--have", 'p = ["y", [], [1, pkgs.a]]')
-        assert report["satisfied"] == []
-        assert report["conflicts"] == [
-            {"path": "p", "values": ['["y",[],[1,pkgs.a],"y"]'], "missing": ["2"]},
-        ]
-        assert report["forward"] == leaves(
-            [fact("set", "p", ["y", [], [1, {"ref": "pkgs.a"}], "y"]), fact("member", "p", 2)],
-        )
-
-        source.write_text(
-            'bluetooth <= { hw.bluetooth = true, unsafe ```nix\n'
-            '  import ./bluetooth.nix\n'
-            '  ``` }\n'
-            'audio(x) <= { bluetooth,\n'
-            '  hm.unsafe ```nix\n'
-            '{ a = "${x} \\n 雪"; } # x\n'
-            '  ```, unsafe ```nix\n'
-            'import ./bluetooth.nix\n'
-            '```,\n'
-            '}\n'
-            'desk <= { audio(1), audio(2), bluetooth }\n',
-            encoding="utf-8",
-        )
-        enabled = fact("set", "hw.bluetooth", True)
-        first = block(source, 1, 44, "  import ./bluetooth.nix\n")
-        # The compiler passes on the code as it is, with the DSL parameter's name in it.
-        hm = block(source, 5, 13, '{ a = "${x} \\n 雪"; } # x\n', ["hm"])
-        # The same code in another place is another block.
-        again = block(source, 7, 15, "import ./bluetooth.nix\n")
-        report = output(source, "desk", "audio(1)")
-        assert report["sources"] == [str(source)]
-        # Two calls of one rule share its blocks.
-        assert report["forward"] == leaves([enabled], [first, hm, again])
-        assert report["conflicts"] == []
-        nodes = {node["call"]["name"]: node for node in report["nodes"]}
-        assert nodes["bluetooth"]["direct"] == leaves([enabled], [first])
-        assert nodes["bluetooth"]["location"] == {"file": str(source), "line": 1, "column": 1}
-        assert nodes["audio"]["direct"] == leaves(unsafe=[hm, again])
-        assert nodes["audio"]["leaves"] == report["forward"]
-        assert nodes["desk"]["direct"] == leaves()
-        # No evidence on the command line covers a block.
-        assert output(source, "desk", "--have", "hw.bluetooth = true")["satisfied"] == []
-        rejected(source, ["desk", "--have", 'unsafe("bluetooth.nix")'], "unexpected")
-        rejected(source, ["desk", "--have", "unsafe ```nix\n{ }\n```"], "unexpected")
-
-        def code(text):
-            source.write_text(text, encoding="utf-8")
-            return [entry["code"] for entry in output(source, "a")["forward"]["unsafe"]]
-
-        assert code("a<={unsafe ````nix\n''\n```\n```,\n''\n`````}") == ["''\n```\n```,\n''\n"]
-        assert code("a<={unsafe\n\t``` nix \n{ }\n\t``` , unsafe```nix\n```}") == ["{ }\n", ""]
-        # Other text after the backticks keeps the block open.
-        assert code("a<={unsafe ```nix\n``` x\n ```\n}") == ["``` x\n"]
-        assert code("a<={a.unsafe = 1, b.unsafe has 2, 3 in unsafe}") == []
-
-        for rule, message in (
-            ("unsafe<={}", "unsafe is reserved"),
-            ('b<={unsafe("b.nix")}', "a ```nix block"),
-            ("b(f)<={hm.unsafe(f)}", "a ```nix block"),
-            ("b<={unsafe}", "a ```nix block"),
-            ("b<={unsafe ``nix\n``}", "a ```nix block"),
-            ("b<={unsafe ```\n{ }\n```}", "unexpected"),
-            ("b<={unsafe ```nixos\n{ }\n```}", "unexpected"),
-            ("b<={unsafe ```nix { }\n```}", "unexpected"),
-            ("b<={\nunsafe ```nix\n{ }\n}", "opened on line 3 has no closing fence"),
-            ("b<={unsafe ````nix\n{ }\n```}", "opened on line 2 has no closing fence"),
-            ("a<={}", "duplicate rule"),
-            ("b(p,p)<={}", "duplicate parameter"),
-            ("b<={missing}", "undefined call"),
-            # A premise the compiler cannot check is no clause, so it never passes silently.
-            ('b<={assume("display")}', "undefined call assume"),
-            ("b<={a(1)}", "arity error"),
-            ("b(v)<={b(1)}", "cycle"),
-            ("b<={c} c<={b}", "cycle"),
-            ("b<={x=y}", "unbound parameter"),
-            ("b<={x=}", "unexpected"),
-            ("b<={x=[y]}", "unbound parameter"),
-            ("b<={x=[1,}", "unexpected"),
-        ):
-            source.write_text("a<={}\n" + rule, encoding="utf-8")
-            rejected(source, ["a"], message)
-
-    named_arguments()
-    argument_requirements()
-    unsafe_arguments()
+        for check in (queries, values, world, unsafe_blocks, invalid_programs, arguments):
+            check(source)
     projects()
+
+    example = output(HERE.parent / "examples" / "users.dsl")
+    assert example["conflicts"] == []
+    assert {tuple(s["args"]) for s in example["forward"]["settings"]} == {
+        ("workstation",), ("workstation", "alice"), ("workstation", "bob"),
+    }
     print("CLI verification passed")
 
 
-def named_arguments():
-    """--args fills @name in option paths and values before all comparisons."""
-    with tempfile.TemporaryDirectory() as temp:
-        source = Path(temp) / "test.dsl"
-        source.write_text(
-            'a <= { @hm.x.list = [1], 2 in @system.hm.list, p.q = pkgs.hm, @hm.unsafe ```nix\n'
-            '{ }\n'
-            '```, @system.deep.unsafe ```nix\n'
-            '{ }\n'
-            '```, unsafe ```nix\n'
-            '{ }\n'
-            '``` }\n'
-            'b <= { @direct.x.list has 2, @direct.x.list has 1 }\n'
-            'c(user) <= { hm.x = user, hm.y = @user, @user in hm.z, hm.l = [[@user], true] }\n'
-            'd <= { c("literal"), leaf(@user), leaf([@user]) }\n'
-            'leaf(v) <= { leaf has v }\n'
-            'e <= { @option = 1 }\n'
-            'f <= { @option has @option-value, @hm.unsafe = 2 }\n',
-            encoding="utf-8",
-        )
-        user = ["home-manager", "users", "first.last"]
-        args = json.dumps({
-            "hm": {"path": user}, "direct": {"path": user}, "system": {"path": []},
-            "option": {"path": ["one"]}, "option-value": [1, ["x", False]],
-            "user": 'al"ice ${x}', "unused": [],
-        })
+def queries(source):
+    """Selections, candidates and evidence stay apart in the report."""
+    source.write_text("""
+development(m, font) <= {
+  editor(m)
+  home.terminal.font(m, alice) = font
+  ssh(m, 22)
+}
+editor(m) <= { nixos.environment.systemPackages(m) has pkgs.neovim }
+ssh(m, port) <= {
+  nixos.services.ssh.enable(m) = true
+  port in nixos.services.ssh.ports(m)
+}
+sync(m) <= { ssh(m, 22), nixos.services.rsyncd.enable(m) = true }
+idle(m) <= {}
+select { development(box, "Iosevka") }
+""", encoding="utf-8")
+    font = setting("set", "home.terminal.font", ["box", "alice"], "Iosevka")
+    editor = setting("member", "nixos.environment.systemPackages", ["box"], {"ref": "pkgs.neovim"})
+    ssh = [
+        setting("set", "nixos.services.ssh.enable", ["box"], True),
+        setting("member", "nixos.services.ssh.ports", ["box"], 22),
+    ]
+    rsync = setting("set", "nixos.services.rsyncd.enable", ["box"], True)
+    ssh_evidence = have("nixos.services.ssh.enable(box) = true", "22 in nixos.services.ssh.ports(box)")
+    development = call("development", "box", "Iosevka")
 
-        def bound(*rest):
-            return output(source, *rest, "--args", args)
+    report = output(source, "--candidate", "sync(box)", *ssh_evidence)
+    assert set(report) == {
+        "sources", "roots", "candidates", "forward", "satisfied", "closure", "interior", "conflicts", "nodes",
+    }
+    assert report["sources"] == [str(source)]
+    assert report["roots"] == [development]
+    assert report["candidates"] == [call("sync", "box")]
+    # Assignments come first, and the candidate adds nothing.
+    assert report["forward"] == requirements([font, ssh[0], editor, ssh[1]])
+    assert report["satisfied"] == [call("ssh", "box", 22)]
+    assert report["interior"] == requirements(ssh)
+    assert report["closure"] == [development, call("editor", "box"), call("ssh", "box", 22)]
+    nodes = by_name(report)
+    assert set(nodes) == {"development", "editor", "ssh", "sync"}
+    assert nodes["development"] == {
+        "call": development,
+        "location": {"file": str(source), "line": 2, "column": 1},
+        "calls": [call("editor", "box"), call("ssh", "box", 22)],
+        "direct": requirements([font]),
+        "transitive": report["forward"],
+    }
+    assert nodes["sync"]["direct"] == requirements([rsync])
+    assert nodes["sync"]["transitive"] == requirements([rsync, *ssh])
 
-        path = "home-manager.users.first.last.x.list"
-        exact = fact("set", path, [1], [*user, "x", "list"])
-        member = fact("member", path, 2, [*user, "x", "list"])
-        expected = leaves(
-            [exact, fact("set", "p.q", {"ref": "pkgs.hm"}), fact("member", "hm.list", 2)],
-            [block(source, 1, 74, "{ }\n", user), block(source, 3, 26, "{ }\n", ["deep"]),
-             block(source, 5, 13, "{ }\n")],
-        )
-        report = bound("a")
-        assert report["forward"] == expected
-        assert report["nodes"][0]["direct"] == report["nodes"][0]["leaves"] == expected
+    # A key includes its arguments, so evidence about one machine says nothing about another.
+    report = output(source, "--candidate", "ssh(laptop,22)", "--candidate", "idle(box)", *ssh_evidence)
+    assert report["satisfied"] == [call("idle", "box"), call("ssh", "box", 22)]
+    assert output(source)["satisfied"] == []
 
-        # Two arguments with one path name one option.
-        both = bound("a", "b")
-        assert both["conflicts"] == [{"path": path, "values": ["[1]"], "missing": ["2"]}]
-        assert member in both["forward"]["facts"]
+    source.write_text("ssh(m) <= { nixos.ssh(m) = m }\nselect { ssh(b), ssh(a), ssh(b) }\n", encoding="utf-8")
+    report = output(source)
+    assert report["roots"] == [call("ssh", "b"), call("ssh", "a")]
+    assert report["forward"] == requirements([setting("set", "nixos.ssh", [m], m) for m in "ab"])
+    assert report["conflicts"] == []
 
-        # Evidence is concrete, and candidates are resolved before the reverse lookup.
-        have = 'home-manager.users."first.last".x.list = [2, 1]'
-        assert bound("--candidate", "b", "--have", have)["satisfied"] == [call("b")]
-        assert bound("--candidate", "b", "--have", "direct.x.list = [2, 1]")["satisfied"] == []
-        assert bound(
-            "--candidate", "b", "--have", "home-manager.users.first.last.x.list = [2, 1]",
-        )["satisfied"] == []
-
-        # A path without @ stays as written, and a parameter can share an argument's name.
-        name = 'al"ice ${x}'
-        report = bound("d")
-        assert report["forward"]["facts"] == [
-            fact("set", "hm.l", [[name], True]), fact("set", "hm.x", "literal"),
-            fact("set", "hm.y", name), fact("member", "hm.z", name),
-            fact("member", "leaf", name), fact("member", "leaf", [name]),
-        ]
-        nodes = {node["call"]["name"]: node for node in report["nodes"]}
-        assert nodes["d"]["calls"] == [call("c", "literal"), call("leaf", name), call("leaf", [name])]
-        assert bound("e", "f")["forward"]["facts"] == [
-            fact("set", "home-manager.users.first.last.unsafe", 2, [*user, "unsafe"]),
-            fact("set", "one", 1), fact("member", "one", [1, ["x", False]]),
-        ]
-
-        root = ["--args", '{"option":{"path":[]}}']
-        rejected(source, ["e", *root], f"{source}:12:8: @option is the root, which is no option")
-        rejected(source, ["leaf(@user)", "--args", args], "@user has a value only inside a rule")
-        rejected(source, ["b", "--have", "@hm.x = 1", "--args", args], "unexpected")
-        rejected(source, ["b", "--prefixes", args], "usage:")
-        for bad, message in (
-            ("[]", "expected a JSON object"), ("{", "malformed or unsupported JSON"),
-            ('{"hm":null}', "malformed or unsupported JSON"), ('{"hm":1.5}', "malformed or unsupported JSON"),
-            ('{"hm":1,"hm":1}', "malformed or unsupported JSON"),
-            ('{"hm":{}}', "hm: expected"), ('{"hm":{"path":"x"}}', "hm: expected"),
-            ('{"hm":{"path":[1]}}', "hm: expected"), ('{"hm":{"path":[""]}}', "hm: expected"),
-            ('{"hm":{"path":[],"x":1}}', "hm: expected"), ('{"hm":{"ref":"pkgs.x"}}', "hm: expected"),
-            ('{"hm":[{"path":[]}]}', "hm: expected"), ('{"a.b":1}', "is not a name"), ('{"@a":1}', "is not a name"),
-        ):
-            rejected(source, ["b", "--args", bad], message)
-        rejected(source, ["b", "--args", args, "--args", args], "given twice")
-
-        for rule, message in (
-            ("b<={x=@y.z}", "unexpected"), ("b<={@ y=1}", "unexpected"), ("b<={@y}", "unexpected"),
-            ("b(@y)<={}", "unexpected"), ("b<={x.@y=1}", "unexpected"),
-            ("b<={x=y}", "unbound parameter y; write @y for a named argument"),
-            ("b<={x=@y, @y.z=1}", f"{source}:2:1: in rule b: @y is a Value at {source}:2:7 but a Path at {source}:2:11"),
-            ("b<={c, x=@y} c<={@y.z=1}", "in rule b: @y is a Path"),
-        ):
-            source.write_text("a<={}\n" + rule, encoding="utf-8")
-            rejected(source, ["a"], message)
+    source.write_text("editor(m) <= { nixos.x(m) = 1 }\n", encoding="utf-8")
+    report = output(source, "--candidate", "editor(box)")
+    assert report["roots"] == report["closure"] == []
+    assert report["forward"] == requirements()
+    assert [node["call"] for node in report["nodes"]] == [call("editor", "box")]
 
 
-def argument_requirements():
-    """The report infers what each rule needs, and only reached rules need values."""
-    with tempfile.TemporaryDirectory() as temp:
-        source = Path(temp) / "test.dsl"
-        source.write_text(
-            'desktop <= { shell, plain }\n'
-            'shell <= {\n'
-            '  git(@user),\n'
-            '  @hm.zsh = true,\n'
-            '}\n'
-            'git(name) <= { @hm.git = name }\n'
-            'plain <= { x = 1 }\n'
-            'unused <= { desktop, @other.unsafe([@extra]) ```nix\n'
-            '{ }\n'
-            '``` }\n'
-            'other-use <= { @user.x = 1 }\n',
-            encoding="utf-8",
-        )
-        shell = {"hm": "Path", "user": "Value"}
-        args = ["--args", '{"user":"alice","hm":{"path":[]}}']
-        report = output(source, "desktop", *args)
-        assert {node["call"]["name"]: node["required"] for node in report["nodes"]} == {
-            "desktop": shell, "shell": shell, "git": {"hm": "Path"}, "plain": {},
-        }
-        assert report["rules"] == [
-            {"name": "desktop", "required": shell},
-            {"name": "shell", "required": shell},
-            {"name": "git", "required": {"hm": "Path"}},
-            {"name": "plain", "required": {}},
-            {"name": "unused", "required": {**shell, "other": "Path", "extra": "Value"}},
-            {"name": "other-use", "required": {"user": "Path"}},
-        ]
-        # Introspection needs no values.
-        assert output(source, "plain")["rules"] == report["rules"]
+def values(source):
+    source.write_text(
+        'a(m,x,y)<={b(m,x),b(m,y),n(m) has -14, n(m) has 3}\n'
+        'b(m,t) <= { p . q(m) = t,}\n'
+        'select { a(box, "tab\\t雪", false) }\n',
+        encoding="utf-8",
+    )
+    report = output(source, *have('p.q(box) = "tab\\t雪"', "p.q(box) = false", "n(box) has -14"))
+    both = [setting("set", "p.q", ["box"], "tab\t雪"), setting("set", "p.q", ["box"], False)]
+    assert report["satisfied"] == [call("b", "box", "tab\t雪"), call("b", "box", False)]
+    assert report["forward"] == requirements(
+        [*both, setting("member", "n", ["box"], -14), setting("member", "n", ["box"], 3)],
+    )
+    assert report["interior"] == requirements(both)
+    assert report["conflicts"] == [
+        {"option": "p.q", "args": ["box"], "values": [r'"tab\u0009雪"', "false"]},
+    ]
 
-        chain = "called through desktop -> shell; desktop requires hm: Path, user: Value"
-        for selection, given, message in (
-            (["desktop"], "{}",
-             f"{source}:3:7: in rule shell: missing argument user, expected a Value; {chain}"),
-            (["desktop"], '{"user":{"path":["x"]}}',
-             f"{source}:3:7: in rule shell: argument user is a Path, expected a Value; {chain}"),
-            (["desktop"], '{"user":"alice"}',
-             f"{source}:4:3: in rule shell: missing argument hm, expected a Path; {chain}"),
-            (["git(1)"], '{"hm":["x"]}',
-             f"{source}:6:16: in rule git: argument hm is a Value, expected a Path; git requires hm: Path"),
-            (["plain", "--candidate", "shell"], "{}", "missing argument user"),
-            # One argument cannot serve two selected rules that differ in its kind.
-            (["desktop", "other-use"], args[1],
-             f"{source}:11:16: in rule other-use: argument user is a Value, expected a Path"),
-        ):
-            rejected(source, [*selection, "--args", given], message)
-        rejected(source, ["desktop"], "missing argument user")
+    source.write_text(
+        'exact(m, x) <= { p(m) = [x, [], [1, pkgs.a], x] }\n'
+        'extra(m) <= { p(m) has 2, p(other) has 2 }\n'
+        'select { exact(box, y), extra(box) }\n',
+        encoding="utf-8",
+    )
+    report = output(source, *have('p(box) = ["y", [], [1, pkgs.a]]'))
+    assert report["satisfied"] == []
+    assert report["conflicts"] == [{
+        "option": "p", "args": ["box"], "values": ['["y",[],[1,pkgs.a],"y"]'], "missing": ["2"],
+    }]
+    assert report["forward"] == requirements([
+        setting("set", "p", ["box"], ["y", [], [1, {"ref": "pkgs.a"}], "y"]),
+        setting("member", "p", ["box"], 2), setting("member", "p", ["other"], 2),
+    ])
+
+    # Only a parameter of the enclosing rule gives a bare name another meaning.
+    source.write_text(
+        'a(m, user) <= { b(user), x(m, "user") = [user, "user", [other], true, "true"] }\n'
+        'b(m) <= { y(m) = user }\n'
+        'select { a(m, alice) }\n',
+        encoding="utf-8",
+    )
+    assert output(source)["forward"]["settings"] == [
+        setting("set", "x", ["m", "user"], ["alice", "user", ["other"], True, "true"]),
+        setting("set", "y", ["alice"], "user"),
+    ]
 
 
-def unsafe_arguments():
-    """An unsafe block carries concrete values next to its unchanged code."""
-    with tempfile.TemporaryDirectory() as temp:
-        source = Path(temp) / "test.dsl"
-        code = 'user: extra: { x = "${user}"; }\n'
-        source.write_text(
-            'a(p) <= { unsafe(@user, [p, 2, pkgs.hello]) ```nix\n' + code + '```,\n'
-            '  @hm.unsafe(true) ```nix\n' + code + '``` }\n'
-            'b <= { a("x"), a("y"), a("x") }\n'
-            'c <= { hm.deep.unsafe() ```nix\n``` }\n',
-            encoding="utf-8",
-        )
-        args = ["--args", '{"user":"alice","hm":{"path":["home"]}}']
+def world(source):
+    """Lookups use input facts, whichever source or option supplies them."""
+    source.write_text("""
+# Inputs are independent of source order.
+serve(s) <= {
+  labels(server(s)) = [hostname(server(s))
+                      token, "s", s]
+  nixos.unsafe(server(s), hostname(server(s))) ```nix
+    x: { }
+  ```
+}
+unused(m) <= { resume(m) = swap(m) }
+select {
+  serve(data)
+  serve("data")
+}
+server(data) = oci
+""", encoding="utf-8")
+    facts = ["--facts", json.dumps({"hostname": {"oci": 'd"b\n😀'}, "server": {"data": "oci"}})]
+    report = output(source, *facts)
+    assert report["roots"] == [call("serve", "data")]
+    assert report["forward"]["settings"] == [
+        setting("set", "labels", ["oci"], ['d"b\n😀', "token", "s", "data"]),
+    ]
+    assert report["forward"]["unsafe"][0]["args"] == ["oci", 'd"b\n😀']
+    failure([source], f"{source}:4:24: undefined fact hostname")
+    failure([source, *facts, "--candidate", "unused(oci)"], "undefined fact swap")
+    failure([source, "--facts", '{"server":{"data":"desktop"}}'], "conflicting fact")
+    failure([source, *facts, *facts], "--facts: given twice")
+    for bad in (
+        "[]", "{", '{"f":{"a":null}}', '{"f":{"a":1.5}}', '{"f":{"a":1,"a":1}}',
+        '{"f":{"a":[{}]}}', '{"a.b":{"a":1}}',
+    ):
+        failure([source, "--facts", bad], "--facts: ")
 
-        def first(value):
-            return block(source, 1, 45, code, args=["alice", [value, 2, {"ref": "pkgs.hello"}]])
+    # An equation in a rule is a requirement, not an input.
+    source.write_text("a(m) <= { f(m) = 1, g(m) = f(m) }\nselect { a(box) }\n", encoding="utf-8")
+    failure([source], "undefined fact f")
+    assert output(source, "--facts", '{"f":{"box":[2,[true]]}}')["forward"]["settings"] == [
+        setting("set", "f", ["box"], 1), setting("set", "g", ["box"], [2, [True]]),
+    ]
 
-        second = block(source, 4, 20, code, ["home"], [True])
-        report = output(source, "b", "c", *args)
-        # Different values make different blocks. Equal ones are one block.
-        assert report["forward"]["unsafe"] == [
-            first("x"), first("y"), second, block(source, 8, 25, "", ["hm", "deep"]),
-        ]
-        direct = [node["direct"]["unsafe"] for node in report["nodes"] if node["call"]["name"] == "a"]
-        assert direct == [[first("x"), second], [first("y"), second]]
-        for rule, message in (
-            ("a<={unsafe(x) ```nix\n``` }", "unbound parameter x"),
-            ("a<={unsafe([x]) ```nix\n``` }", "unbound parameter x"),
-            ("a<={unsafe(@x.y) ```nix\n``` }", "unexpected"),
-            ("a<={unsafe(1 ```nix\n``` }", "unexpected"),
-            ("a<={unsafe(@x) ```nix\n``` }", "missing argument x, expected a Value"),
-        ):
-            source.write_text(rule, encoding="utf-8")
-            rejected(source, ["a"], message)
+
+def unsafe_blocks(source):
+    source.write_text(
+        'bluetooth(m) <= { nixos.bluetooth(m) = true, nixos.unsafe(m) ```nix\n'
+        '  import ./bluetooth.nix\n'
+        '  ``` }\n'
+        'audio(m, x) <= { bluetooth(m),\n'
+        '  home.unsafe(m, alice, [x, pkgs.hello]) ```nix\n'
+        '{ a = "${x} \\n 雪"; } # x\n'
+        '  ```, account.unsafe(m, alice) ```nix\n'
+        'import ./bluetooth.nix\n'
+        '```,\n'
+        '}\n'
+        'desk(m) <= { audio(m, 2), audio(m, 1), bluetooth(m) }\n'
+        'select { desk(box), audio(box, 1) }\n',
+        encoding="utf-8",
+    )
+    enabled = setting("set", "nixos.bluetooth", ["box"], True)
+    first = block(source, 1, 62, "  import ./bluetooth.nix\n")
+
+    def home(x):
+        # The code is passed on as it is, with the parameter's name in it.
+        return block(source, 5, 42, '{ a = "${x} \\n 雪"; } # x\n', "home", ["box", "alice", [x, {"ref": "pkgs.hello"}]])
+
+    # The same code in another place is another block.
+    account = block(source, 7, 33, "import ./bluetooth.nix\n", "account", ["box", "alice"])
+    report = output(source, *have("nixos.bluetooth(box) = true"))
+    # Two calls of one rule share the blocks whose arguments agree.
+    assert report["forward"] == requirements([enabled], [first, home(1), home(2), account])
+    assert report["conflicts"] == []
+    # No evidence on the command line covers a block.
+    assert report["satisfied"] == []
+    nodes = by_name(report)
+    assert nodes["bluetooth"]["direct"] == requirements([enabled], [first])
+    assert nodes["desk"]["direct"] == requirements()
+    direct = [node["direct"] for node in report["nodes"] if node["call"]["name"] == "audio"]
+    assert direct == [requirements(unsafe=[home(1), account]), requirements(unsafe=[home(2), account])]
+
+    # The compiler reports every scope, and only the backend knows which exist.
+    source.write_text(
+        "a(m) <= {\n  custom.option(m) = 1\n  custom.unsafe(m) ```nix\n{ }\n```\n  custom.unsafe([m], 1) ```nix\n{ }\n```\n}\n"
+        "select { a(box) }\n",
+        encoding="utf-8",
+    )
+    assert output(source)["forward"] == requirements(
+        [setting("set", "custom.option", ["box"], 1)],
+        [
+            block(source, 3, 20, "{ }\n", "custom"),
+            block(source, 6, 25, "{ }\n", "custom", [["box"], 1]),
+        ],
+    )
+
+    def code(fences):
+        source.write_text("a(m)<={" + fences + "}\nselect { a(box) }", encoding="utf-8")
+        return [entry["code"] for entry in output(source)["forward"]["unsafe"]]
+
+    assert code("nixos.unsafe(m) ````nix\n''\n```\n```,\n''\n`````") == ["''\n```\n```,\n''\n"]
+    assert code("nixos.unsafe(m)\n\t``` nix \n{ }\n\t``` , nixos.unsafe(m)```nix\n```") == ["{ }\n", ""]
+    # Other text after the backticks keeps the block open.
+    assert code("nixos.unsafe(m) ```nix\n``` x\n ```\n") == ["``` x\n"]
+
+
+def invalid_programs(source):
+    fence = "```nix\n{ }\n```"
+    for rule, message in (
+        ("a(m)<={}", "duplicate rule"),
+        ("b(p,p)<={}", "duplicate parameter"),
+        ("b(true)<={}", "reserved parameter"),
+        ("unsafe(m)<={}", "unsafe is reserved"),
+        # Rules are checked even if nothing reaches them.
+        ("b(m)<={missing(m)}", "undefined call missing"),
+        ("b(m)<={a(m,1)}", "arity error"),
+        ("b(v)<={b(1)}", "cycle"),
+        ("b(m)<={c(m)} c(m)<={b(m)}", "cycle"),
+        ("select { missing(box) }", "undefined call missing"),
+        ("select { a }", "arity error"),
+        ("select { a(box) a(laptop) }", "comma or newline"),
+        ("b(m)<={x(m) = 1} select { b(1) }", "expected string arguments"),
+        ("b(m)<={nixos.x([m]) = 1} select { b(box) }", "expected string arguments"),
+        ("f(box)=1 f(box)=true", "conflicting fact"),
+        # The rest are syntax errors, whose wording is not fixed.
+        ("f(box) = g(box)", None),
+        ("f(1) = 1", None),
+        ("b(m)<={x(m)=}", None),
+        ("b(m)<={x(m)=[1,}", None),
+        ("b(m)<={x(m)=y.z}", None),
+        ("b(m)<={x = 1}", None),
+        ("b(m)<={x() = 1}", None),
+        ("b(m)<={1 in x}", None),
+        ("b(m)<={x(m) = @y}", None),
+        ("b(m)<={@y.x(m) = 1}", None),
+        (f"b(m)<={{unsafe(m) {fence}}}", None),
+        (f"b(m)<={{nixos.deep.unsafe(m) {fence}}}", None),
+        (f"b(m)<={{nixos.unsafe {fence}}}", None),
+        (f"b(m)<={{nixos.unsafe() {fence}}}", None),
+        ('b(m)<={nixos.unsafe(m, "b.nix")}', None),
+        ("b(m)<={nixos.unsafe(m) ``nix\n``}", None),
+        ("b(m)<={nixos.unsafe(m) ```\n{ }\n```}", None),
+        ("b(m)<={nixos.unsafe(m) ```nixos\n{ }\n```}", None),
+        ("b(m)<={nixos.unsafe(m) ```nix { }\n```}", None),
+        ("b(m)<={\nnixos.unsafe(m) ```nix\n{ }\n}", "opened on line 3 has no closing fence"),
+        ("b(m)<={nixos.unsafe(m) ````nix\n{ }\n```}", "opened on line 2 has no closing fence"),
+    ):
+        source.write_text("a(m)<={}\n" + rule, encoding="utf-8")
+        failure([source], message or f"{source}:")
+
+
+def arguments(source):
+    source.write_text("a(m) <= { x(m) = 1 }\n", encoding="utf-8")
+    failure([source, "--candidate", "missing(box)"], "undefined call missing")
+    failure([source, "--candidate", "a(b(box))"], "--candidate")
+    for evidence in (
+        "a(box)", "x = 1", "x(box) = f(box)", 'x."y.z"(box) = 1', "nixos.unsafe(box) ```nix\n{ }\n```",
+    ):
+        failure([source, "--have", evidence], "--have")
+    for bad in ([], [source, "a(box)"], ["--props", source, "a(box)"], [source, "--unknown"]):
+        failure(bad, "usage:")
 
 
 def projects():
@@ -455,85 +361,81 @@ def projects():
         "props/audio/audio.dsl",
         "props/audio/mixer.dsl",
         "props/base.dsl",
-        "props/forced/forced.dsl",
         "props/net/bluetooth.dsl",
         "props/ui/nested/deep/display.dsl",
         "props/ui/other.dsl",
     ]
-    selection = ("extra", "audio", "mixer")
-    report = output("--props", "props", "--props", "extra.dsl", *selection)
+    report = output("--props", "props", "--props", "extra.dsl")
     # Hidden entries and files without .dsl are skipped: either would break the load.
     assert report["sources"] == fixture
     assert report["forward"]["unsafe"] == [
-        block("props/audio/audio.dsl", 2, 10, "  import ./audio.nix\n"),
-        block("props/audio/audio.dsl", 5, 10, "  import ./shared.nix\n"),
-        block("props/audio/mixer.dsl", 2, 10, "  import ./shared.nix\n"),
-        block("props/net/bluetooth.dsl", 2, 10, "  import ./shared.nix\n"),
+        block("props/audio/audio.dsl", 2, 19, "  import ./audio.nix\n"),
+        block("props/audio/audio.dsl", 5, 19, "  import ./shared.nix\n"),
+        block("props/audio/mixer.dsl", 2, 19, "  import ./shared.nix\n"),
+        block("props/net/bluetooth.dsl", 2, 19, "  import ./shared.nix\n"),
     ]
+    # Nobody selects the rule `other`, so its conflict stays out.
     assert report["conflicts"] == []
-    nodes = {node["call"]["name"]: node for node in report["nodes"]}
+    nodes = by_name(report)
     assert set(nodes) == {"extra", "desktop", "editor", "display", "audio", "mixer", "bluetooth"}
-    assert nodes["display"]["location"] == {
-        "file": "props/ui/nested/deep/display.dsl", "line": 1, "column": 1,
-    }
     assert nodes["desktop"]["location"] == {"file": "props/base.dsl", "line": 2, "column": 1}
-    assert places(nodes["mixer"]["direct"]["unsafe"]) == [("props/audio/mixer.dsl", 2, 10)]
 
-    # The order and overlap of the given paths change nothing but the roots.
-    reordered = output(
-        "--props", "extra.dsl", "--props", "props/net", "--props", "./props",
-        "--props", "props/../props/base.dsl", *reversed(selection),
+    # The order and overlap of the given paths change nothing.
+    assert report == output(
+        "--props", "extra.dsl", "--props", "props/net", "--props", "./props", "--props", "props/../props/base.dsl",
     )
-    assert reordered["roots"] == list(reversed(report["roots"]))
-    assert {**reordered, "roots": None} == {**report, "roots": None}
-    assert output("props", "editor")["sources"] == fixture[1:]
+    alone = output("props")
+    assert alone["sources"] == fixture[1:] and alone["roots"] == []
 
-    # A rule nobody selects adds nothing, so its conflict stays out.
-    conflict = output("--props", "props", "editor", "other")
-    assert conflict["conflicts"] == [
-        {"path": "test.fonts", "values": ['["a","b","a"]'], "missing": ['"c"']},
-    ]
-    # The compiler never reads the file that an unsafe block imports.
-    assert output("--props", "props", "absent")["forward"]["unsafe"][0]["code"] == "  import ./absent.nix\n"
-
-    duplicate = failure(["--props", "props", "--props", "duplicate", "editor"], "duplicate rule editor")
+    duplicate = failure(["--props", "props", "--props", "duplicate"], "duplicate rule editor")
     assert duplicate.splitlines() == [
         "duplicate/editor.dsl:2:1: duplicate rule editor",
         "props/base.dsl:1:1: duplicate rule editor",
     ]
-    failure(["--props", "missing", "editor"], "missing: no such file or directory")
-    failure(["--props", "links/source", "linked"], "links/source/alias.dsl: is a symbolic link")
-    failure(["--props", "links/source/alias.dsl", "linked"], "is a symbolic link")
+    failure(["--props", "missing"], "missing: no such file or directory")
+
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "a" / "b").mkdir(parents=True)
         (root / "real").mkdir()
-        (root / "a" / "caller.dsl").write_text("caller <= { callee, unsafe ```nix\n./m.nix\n``` }\n", encoding="utf-8")
-        (root / "real" / "hidden.dsl").write_text("hidden <= {}\n", encoding="utf-8")
+        (root / "real" / "hidden.dsl").write_text("hidden(m) <= {}\n", encoding="utf-8")
+        caller = root / "a" / "caller.dsl"
+        caller.write_text("caller(m) <= { callee(m) }\nselect { caller(box) }\n", encoding="utf-8")
         os.symlink("../real", root / "a" / "linked")
-        failure(["--props", "a", "caller"], "a/caller.dsl:1:1: in rule caller: undefined call callee", cwd=root)
-        (root / "a" / "b" / "callee.dsl").write_text("\n  callee <= { unsafe ```nix\n./m.nix\n``` }\n", encoding="utf-8")
-        tree = output("--props", ".", "caller", cwd=root)
-        # A linked directory is not walked.
-        assert tree["sources"] == ["a/b/callee.dsl", "a/caller.dsl", "real/hidden.dsl"]
-        assert places(tree["forward"]["unsafe"]) == [("a/b/callee.dsl", 2, 22), ("a/caller.dsl", 1, 28)]
-        assert output("--props", "a", "caller", cwd=root)["sources"] == ["a/b/callee.dsl", "a/caller.dsl"]
-        located = {n["call"]["name"]: n["location"] for n in tree["nodes"]}
-        assert located["callee"] == {"file": "a/b/callee.dsl", "line": 2, "column": 3}
+        failure(["a"], "a/caller.dsl:1:1: in rule caller: undefined call callee", cwd=root)
 
-        (root / "a" / "b" / "broken.dsl").write_text("x <= {\n  p = }\n", encoding="utf-8")
-        failure(["--props", "a", "caller"], "a/b/broken.dsl:2:7: unexpected", cwd=root)
-        (root / "a" / "b" / "broken.dsl").unlink()
+        callee = root / "a" / "b" / "callee.dsl"
+        callee.write_text("\n  callee(m) <= { nixos.unsafe(m) ```nix\n./m.nix\n``` }\n", encoding="utf-8")
+        tree = output(".", cwd=root)
+        assert tree["sources"] == ["a/b/callee.dsl", "a/caller.dsl", "real/hidden.dsl"]
+        # The imported file need not exist, because the compiler never reads it.
+        assert places(tree["forward"]["unsafe"]) == [("a/b/callee.dsl", 2, 34)]
+        assert by_name(tree)["callee"]["location"] == {"file": "a/b/callee.dsl", "line": 2, "column": 3}
+        # A linked directory is not walked, but a linked source is an error.
+        assert output("a", cwd=root)["sources"] == ["a/b/callee.dsl", "a/caller.dsl"]
+        alias = root / "real" / "alias.dsl"
+        alias.symlink_to(caller)
+        for path in ("real", "real/alias.dsl"):
+            failure([path], "real/alias.dsl: is a symbolic link", cwd=root)
+
+        broken = root / "a" / "b" / "broken.dsl"
+        broken.write_text("x(m) <= {\n  p(m) = }\n", encoding="utf-8")
+        failure(["a"], "a/b/broken.dsl:2:10: unexpected", cwd=root)
+        broken.unlink()
 
         # --source reads one file under a name that the report repeats exactly.
         copy = root / "copy.txt"
-        copy.write_text('named <= { caller, unsafe ```nix\n./n.nix\n``` }\n', encoding="utf-8")
-        named = output("--props", "a", "--source", "/virtual/./dir/named.dsl", copy, "named", cwd=root)
-        assert named["sources"] == ["/virtual/./dir/named.dsl", "a/b/callee.dsl", "a/caller.dsl"]
-        assert named["forward"]["unsafe"][0] == block("/virtual/./dir/named.dsl", 1, 27, "./n.nix\n")
-        assert {n["call"]["name"]: n["location"]["file"] for n in named["nodes"]}["named"] == "/virtual/./dir/named.dsl"
+        copy.write_text(
+            "named(m) <= { nixos.unsafe(m) ```nix\n./n.nix\n``` }\nselect { named(box) }\n", encoding="utf-8",
+        )
+        name = "/virtual/./dir/named.dsl"
+        named = output("--props", "a", "--source", name, copy, cwd=root)
+        assert named["sources"] == [name, "a/b/callee.dsl", "a/caller.dsl"]
+        assert named["forward"]["unsafe"][0] == block(name, 1, 31, "./n.nix\n")
+        assert by_name(named)["named"]["location"]["file"] == name
+        assert output("--source", name, copy, cwd=root)["roots"] == [call("named", "box")]
         failure(
-            ["--source", "a/caller.dsl", copy, "--props", "a", "caller"],
+            ["--source", "a/caller.dsl", copy, "--props", "a"],
             "a/caller.dsl: given twice with different text", cwd=root,
         )
 

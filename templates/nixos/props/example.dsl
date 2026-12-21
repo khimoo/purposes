@@ -1,1 +1,3 @@
-example <= { pkgs.hello in environment.systemPackages }
+example(m) <= { pkgs.hello in nixos.environment.systemPackages(m) }
+
+select { }

@@ -20,125 +20,110 @@ main = do
   case arguments of
     ["--help"] -> putStrLn usage
     _ -> do
-      (paths, named, bindings, query) <- either die pure (parseArguments arguments)
-      collected <- checked (readSources paths)
-      given <- traverse (\(name, file) -> checked (readSource name file)) named
-      project <- either (die . show) pure (loadProject (collected ++ given))
-      grounded <- either (die . show) pure (instantiateWith bindings (projectRules project) query)
-      putStrLn (jsonReport project query grounded)
+      options <- either die pure (parseArguments arguments)
+      let facts = fromMaybe [] (argumentFacts options)
+      collected <- checked (readSources (argumentPaths options))
+      given <- traverse (\(name, file) -> checked (readSource name file)) (argumentNamed options)
+      project <- either (die . show) pure (loadProject facts (collected ++ given))
+      grounded <- either (die . show) pure (instantiate (projectRules project) (candidates options))
+      putStrLn (jsonReport project options grounded)
   where
     checked action = action >>= either (die . show) pure
 
 usage :: String
 usage = intercalate "\n"
-  [ "usage: purposes [--props PATH]... [--source NAME FILE]... [PATH] ROOT..."
-  , "                [--candidate CALL]... [--have FACT]... [--args JSON]"
-  , "Without --props or --source, the first argument is the PATH."
-  , "--props PATH       read the file PATH, or every .dsl file below the directory PATH"
-  , "--source NAME FILE read FILE as the source NAME, reported exactly as given"
-  , "--have FACT        assume a fact about a concrete option path"
-  , "--args JSON        give the named arguments that rules use as @name, such as"
-  , "                   {\"user\":\"alice\",\"hm\":{\"path\":[\"home-manager\",\"users\",\"alice\"]}}"
-  , "                   a path can start an option path, and {\"path\":[]} is the root"
+  [ "usage: purposes (PATH | [--props PATH]... [--source NAME FILE]...)"
+  , "                [--candidate CALL]... [--have REQUIREMENT]... [--facts JSON]"
+  , "Selections come from select blocks in the DSL."
+  , "--props PATH       read a file, or all .dsl files below a directory"
+  , "--source NAME FILE read FILE as the source NAME"
+  , "--facts JSON       add a nested object of input facts"
+  , "--candidate CALL   include a call in the analysis without selecting it"
+  , "--have REQUIREMENT suppose that a concrete setting holds"
   ]
 
 data Options = Options
   { argumentPaths :: [FilePath]
   , argumentNamed :: [(FilePath, FilePath)]
-  , argumentRest :: [String]
-  , argumentBindings :: Maybe Arguments
-  , argumentQuery :: Query
+  , argumentFacts :: Maybe [(Call Text.Text, Value)]
+  , candidates :: [Call Value]
+  , assumptions :: Requirements
   }
 
-parseArguments :: [String] -> Either String ([FilePath], [(FilePath, FilePath)], Arguments, Query)
-parseArguments arguments = do
-  parsed <- go arguments (Options [] [] [] Nothing (Query [] [] mempty))
-  (paths, roots) <- case (reverse (argumentPaths parsed), argumentNamed parsed, reverse (argumentRest parsed)) of
-    ([], [], path : rest) -> Right ([path], rest)
-    ([], [], []) -> Left usage
-    (paths, _, rest) -> Right (paths, rest)
-  calls <- traverse (fromArgument "root" parseCall) roots
-  let query = argumentQuery parsed
-  when (null calls && null (queryCandidates query)) (Left usage)
-  pure (paths, reverse (argumentNamed parsed), fromMaybe Map.empty (argumentBindings parsed), query
-    { queryRoots = calls
-    , queryCandidates = reverse (queryCandidates query)
-    })
+parseArguments :: [String] -> Either String Options
+parseArguments arguments = go arguments Nothing (Options [] [] Nothing [] mempty)
   where
+    fromPath path parsed = case (path, argumentPaths parsed, argumentNamed parsed) of
+      (Nothing, [], []) -> Left usage
+      (Nothing, _, _) -> Right parsed
+      (Just file, [], []) -> Right parsed { argumentPaths = [file] }
+      _ -> Left usage
+
     fromArgument label parser input =
       either (\err -> Left (label ++ ": " ++ show err)) Right (parser (Text.pack input))
 
-    go [] parsed = Right parsed
-    go ("--props" : path : rest) parsed = go rest parsed { argumentPaths = path : argumentPaths parsed }
-    go ("--source" : name : file : rest) parsed =
-      go rest parsed { argumentNamed = (name, file) : argumentNamed parsed }
-    go ("--candidate" : input : rest) parsed = do
+    go [] path parsed = fromPath path parsed { candidates = reverse (candidates parsed) }
+    go ("--props" : file : rest) path parsed =
+      go rest path parsed { argumentPaths = file : argumentPaths parsed }
+    go ("--source" : name : file : rest) path parsed =
+      go rest path parsed { argumentNamed = (name, file) : argumentNamed parsed }
+    go ("--candidate" : input : rest) path parsed = do
       call <- fromArgument "--candidate" parseCall input
-      let query = argumentQuery parsed
-      go rest parsed { argumentQuery = query { queryCandidates = call : queryCandidates query } }
-    go ("--have" : input : rest) parsed = do
-      fact <- fromArgument "--have" parseFact input
-      let query = argumentQuery parsed
-      go rest parsed { argumentQuery = query { queryHave = requirement fact <> queryHave query } }
-    go ("--args" : input : rest) parsed = do
-      when (isJust (argumentBindings parsed)) (Left "--args: given twice")
-      bindings <- either (Left . ("--args: " ++)) Right (parseBindings (Text.pack input))
-      go rest parsed { argumentBindings = Just bindings }
-    go (input : rest) parsed
-      | "--" `isPrefixOf` input = Left usage
-      | otherwise = go rest parsed { argumentRest = input : argumentRest parsed }
+      go rest path parsed { candidates = call : candidates parsed }
+    go ("--have" : input : rest) path parsed = do
+      setting <- fromArgument "--have" parseSetting input
+      go rest path parsed { assumptions = requirement setting <> assumptions parsed }
+    go ("--facts" : input : rest) path parsed = do
+      when (isJust (argumentFacts parsed)) (Left "--facts: given twice")
+      facts <- either (Left . ("--facts: " ++)) Right (parseFacts (Text.pack input))
+      go rest path parsed { argumentFacts = Just facts }
+    go (input : rest) path parsed
+      | isPrefixOf "--" input || isJust path = Left usage
+      | otherwise = go rest (Just input) parsed
 
--- | No error carries a value from the input.
-parseBindings :: Text.Text -> Either String Arguments
-parseBindings input = case parseJson input of
-  Left (line, column) ->
-    Left ("malformed or unsupported JSON at line " ++ show line ++ ", column " ++ show column)
-  Right (Object members) -> Map.fromList <$> traverse entry members
-  Right _ -> Left "expected a JSON object from names to arguments"
+jsonLiteral :: Json -> Maybe Value
+jsonLiteral (Literal literal) = Just literal
+jsonLiteral (Array items) = List <$> traverse jsonLiteral items
+jsonLiteral (Object _) = Nothing
+
+parseFacts :: Text.Text -> Either String [(Call Text.Text, Value)]
+parseFacts input = case parseJson input of
+  Right (Object fields) -> concat <$> traverse field fields
+  _ -> Left "expected a JSON object of facts"
   where
-    entry (key, json) = (,) <$> name key <*> maybe (Left (key ++ expected)) Right (binding json)
-    expected = ": expected a boolean, an integer, a string, a list of these, or {\"path\":[NAME...]}"
-    binding (Object [("path", Array items)]) = PathArgument <$> traverse component items
-    binding json = ValueArgument <$> value json
-    component (Literal (Text text)) | not (null text) = Just (Text.pack text)
-    component _ = Nothing
-    value (Literal literal) = Just literal
-    value (Array items) = List <$> traverse value items
-    value (Object _) = Nothing
-    name key = case parseName (Text.pack key) of
-      Right parsed | nameText parsed == Text.pack key -> Right parsed
+    field (key, json) = case parseName (Text.pack key) of
+      Right name | nameText name == Text.pack key -> collect name [] json
       _ -> Left (show key ++ " is not a name")
+    collect name args (Object children) =
+      concat <$> traverse (\(key, child) -> collect name (Text.pack key : args) child) children
+    collect name args json = case jsonLiteral json of
+      Just value -> Right [(Call name (reverse args), value)]
+      Nothing -> Left "expected a boolean, integer, string or list of these"
 
-jsonReport :: Project -> Query -> Grounded -> String
-jsonReport project query grounded = jsonObject
+jsonReport :: Project -> Options -> Grounded -> String
+jsonReport project options grounded = jsonObject
   [ ("sources", jsonArray jsonString (projectSources project))
-  , ("roots", jsonArray jsonCall (queryRoots query))
-  , ("candidates", jsonArray jsonCall (queryCandidates query))
-  , ("forward", jsonLeaves leaves)
+  , ("roots", jsonArray jsonCall (selectedCalls grounded))
+  , ("candidates", jsonArray jsonCall (candidates options))
+  , ("forward", jsonRequirements forward)
   , ("satisfied", calls (upper connection have))
   , ("closure", calls (closure connection roots))
-  , ("interior", jsonLeaves (interior connection have))
-  , ("conflicts", jsonArray jsonConflict (conflictDetails leaves))
+  , ("interior", jsonRequirements (interior connection have))
+  , ("conflicts", jsonArray jsonConflict (conflicts forward))
   , ("nodes", jsonArray (jsonNode (projectRules project)) (Map.toAscList (groundedNodes grounded)))
-  , ("rules", jsonArray rule (ruleNames (projectParsed project)))
   ]
   where
     connection = relation grounded
     roots = rootPurposes grounded
-    leaves = lower connection roots
-    have = queryHave query
-    rule name = jsonObject
-      [ ("name", jsonString (Text.unpack (nameText name)))
-      , ("required", jsonRequired (ruleRequired (projectRules project) name))
-      ]
+    forward = lower connection roots
+    have = assumptions options
     calls = jsonArray jsonCall . Set.toAscList . purposeCalls
 
 jsonNode :: Validated -> (Call Value, Node) -> String
 jsonNode rules (call@(Call name _), node) = jsonObject
   [ ("call", jsonCall call)
   , ("location", maybe "null" jsonLocation (ruleLocation rules name))
-  , ("required", jsonRequired (ruleRequired rules name))
   , ("calls", jsonArray jsonCall (nodeCalls node))
-  , ("direct", jsonLeaves (nodeFacts node))
-  , ("leaves", jsonLeaves (nodeLeaves node))
+  , ("direct", jsonRequirements (nodeDirect node))
+  , ("transitive", jsonRequirements (nodeTransitive node))
   ]

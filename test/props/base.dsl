@@ -1,7 +1,2 @@
-editor <= { test.packages = [pkgs.hello, pkgs.git], test.fonts = ["a", "b", "a"] }
-desktop <= { editor, display, test.fonts has "b" }
-absent <= {
-  unsafe ```nix
-  import ./absent.nix
-  ```
-}
+editor(m) <= { nixos.test.packages(m) = [pkgs.hello, pkgs.git], nixos.test.fonts(m) = ["a", "b", "a"] }
+desktop(m) <= { editor(m), display(m), nixos.test.fonts(m) has "b" }

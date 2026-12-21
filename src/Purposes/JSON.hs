@@ -1,13 +1,12 @@
 module Purposes.JSON
-  ( jsonString, jsonArray, jsonObject, jsonCall, jsonFacts, jsonUnsafe, jsonLeaves, jsonConflict, jsonLocation, jsonRequired
+  ( jsonString, jsonArray, jsonObject, jsonCall, jsonRequirements, jsonConflict, jsonLocation
   , Json(..), parseJson ) where
 
 import Control.Monad (unless, void, when)
 import Data.Bifunctor (first)
 import Data.Char (chr, digitToInt, ord)
 import Data.List (intercalate, nub)
-import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -39,66 +38,51 @@ jsonValue :: Value -> String
 jsonValue (Text value) = jsonString value
 jsonValue (Number value) = show value
 jsonValue (Boolean value) = if value then "true" else "false"
-jsonValue (Package reference) = jsonObject [("ref", jsonPath reference)]
+jsonValue (Package reference) = jsonObject [("ref", jsonSymbol reference)]
 jsonValue (List items) = jsonArray jsonValue items
 
-jsonPath :: Path -> String
-jsonPath = jsonString . Text.unpack . pathText
+jsonSymbol :: Symbol -> String
+jsonSymbol = jsonString . Text.unpack . symbolText
 
 jsonCall :: Call Value -> String
 jsonCall (Call name arguments) =
   jsonObject [("name", jsonString (Text.unpack (nameText name))), ("args", jsonArray jsonValue arguments)]
 
-jsonLeaves :: Requirements -> String
-jsonLeaves requirements = jsonObject
-  [ ("facts", jsonFacts requirements)
-  , ("unsafe", jsonUnsafe requirements)
+-- | Settings in key and value order within each operation. Unsafe blocks in the
+-- order of their location, scope and arguments.
+jsonRequirements :: Requirements -> String
+jsonRequirements requirements = jsonObject
+  [ ("settings", jsonArray setting (requirementSettings requirements))
+  , ("unsafe", jsonArray block (Set.toAscList (requirementUnsafe requirements)))
   ]
-
-jsonFacts :: Requirements -> String
-jsonFacts = jsonArray id . mapMaybe field . requirementFacts
   where
-    field (Assign path value) = Just (render "set" path value)
-    field (Member path value) = Just (render "member" path value)
-    field (Unsafe _) = Nothing
-    render operation path value = jsonObject
-      [ ("op", jsonString operation)
-      , ("path", jsonPath path)
-      , ("segments", jsonSegments (pathSegments path))
-      , ("value", jsonValue value)
-      ]
-
-jsonSegments :: [Text] -> String
-jsonSegments = jsonArray (jsonString . Text.unpack)
-
--- | The unsafe blocks, ordered by the location of the opening fence, then by the
--- option path and then by the arguments.
-jsonUnsafe :: Requirements -> String
-jsonUnsafe = jsonArray block . Set.toAscList . requirementUnsafe
-  where
+    setting (Assign key value) = entry "set" key value
+    setting (Member key value) = entry "member" key value
+    entry operation key value = jsonObject $
+      ("op", jsonString operation) : keyFields key ++ [("value", jsonValue value)]
     block unsafe = jsonObject $ locationFields (unsafeLocation unsafe) ++
-      [ ("path", jsonSegments (unsafePath unsafe))
-      , ("args", jsonArray jsonValue (unsafeArguments unsafe))
+      [ ("scope", jsonString (Text.unpack (nameText (unsafeScope unsafe))))
+      , ("args", jsonArray jsonValue (NonEmpty.toList (unsafeArguments unsafe)))
       , ("code", jsonString (Text.unpack (unsafeCode unsafe)))
       ]
 
+keyFields :: Key -> [(String, String)]
+keyFields (Key option args) =
+  [ ("option", jsonSymbol option)
+  , ("args", jsonArray (jsonString . Text.unpack) (NonEmpty.toList args))
+  ]
+
 jsonConflict :: Conflict -> String
 jsonConflict conflict = jsonObject $
-  [ ("path", jsonPath (conflictPath conflict))
-  , ("values", literals (conflictValues conflict))
-  ]
+  keyFields (conflictKey conflict)
+  ++ [("values", literals (conflictValues conflict))]
   ++ [("missing", literals missing) | not (Set.null missing)]
   where
     missing = conflictMissing conflict
     literals = jsonArray (jsonString . literal) . Set.toAscList
-    literal (Package reference) = Text.unpack (pathText reference)
+    literal (Package reference) = Text.unpack (symbolText reference)
     literal (List items) = "[" ++ intercalate "," (map literal items) ++ "]"
     literal value = jsonValue value
-
--- | The kind of each named argument, as in @{"hm":"Path","user":"Value"}@.
-jsonRequired :: Map.Map Name ArgumentKind -> String
-jsonRequired required = jsonObject
-  [(Text.unpack (nameText name), jsonString (show kind)) | (name, kind) <- Map.toAscList required]
 
 jsonLocation :: Location -> String
 jsonLocation = jsonObject . locationFields

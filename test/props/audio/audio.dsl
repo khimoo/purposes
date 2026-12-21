@@ -1,8 +1,8 @@
-audio <= { bluetooth,
-  unsafe ```nix
+audio(m) <= { bluetooth(m),
+  nixos.unsafe(m) ```nix
   import ./audio.nix
   ```,
-  unsafe ```nix
+  nixos.unsafe(m) ```nix
   import ./shared.nix
   ```
 }

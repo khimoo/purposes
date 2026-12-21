@@ -1,22 +1,35 @@
 cabal-version: 3.0
 name: purposes
 version: 0.1.0.0
-synopsis: Compile purpose declarations into a finite relation
-description: Parse, validate, and instantiate purpose declarations. Query their
-             transitive requirements and inspect direct derivation edges.
+synopsis: Compile selected purposes into configuration requirements
+description: Parse and validate rules, facts and selections. Compute the least
+             requirements of a selection and the calls that given requirements
+             cover.
 category: Configuration
 build-type: Simple
-extra-source-files:
+extra-doc-files:
     README.md
     spec/semantics.md
-    spec/cases.json
-    test/conformance.py
+extra-source-files:
     examples/Library.hs
     examples/purposes.dsl
+    examples/users.dsl
+    spec/cases.json
     test/cli.py
+    test/conformance.py
+    test/duplicate/editor.dsl
+    test/extra.dsl
+    test/props/.draft.dsl
+    test/props/audio/audio.dsl
+    test/props/audio/mixer.dsl
+    test/props/base.dsl
+    test/props/net/bluetooth.dsl
+    test/props/notes.md
+    test/props/ui/nested/deep/display.dsl
+    test/props/ui/other.dsl
 
 library
-    exposed-modules: Purposes, Purposes.JSON, Purposes.Manifest, Purposes.Project, Galois
+    exposed-modules: Purposes, Purposes.JSON, Purposes.Project, Galois
     hs-source-dirs: src
     build-depends:
         base >=4.15 && <5,
@@ -33,16 +46,6 @@ executable purposes
     build-depends:
         base >=4.15 && <5,
         containers >=0.6,
-        purposes,
-        text >=1.2
-    default-language: Haskell2010
-    ghc-options: -Wall
-
-executable purposes-check
-    main-is: Check.hs
-    hs-source-dirs: app
-    build-depends:
-        base >=4.15 && <5,
         purposes,
         text >=1.2
     default-language: Haskell2010

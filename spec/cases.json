@@ -6,6 +6,7 @@
   {"name":"empty list","rules":{"a":[{"set":[]}]},"roots":["a"],"expect":{"set":[]}},
   {"name":"nested member","rules":{"a":[{"set":[[1],[]]},{"member":[1]}]},"roots":["a"],"expect":{"set":[[1],[]]}},
   {"name":"string list","rules":{"a":[{"set":["first","fallback"]},{"member":"fallback"}]},"roots":["a"],"expect":{"set":["first","fallback"]}},
+  {"name":"entailed but unselected rule","rules":{"a":[{"set":[1,2]}],"b":[{"member":1}],"c":[{"member":3}]},"roots":["a"],"expect":{"set":[1,2]}},
   {"name":"distinct scalars","rules":{"a":[{"set":false}],"b":[{"set":true}]},"roots":["a","b"],"expect":{"conflict":true}},
   {"name":"scalar cannot contain","rules":{"a":[{"set":1},{"member":1}]},"roots":["a"],"expect":{"conflict":true}},
   {"name":"order matters","rules":{"a":[{"set":[1,2]}],"b":[{"set":[2,1]}]},"roots":["a","b"],"expect":{"conflict":true}},

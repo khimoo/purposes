@@ -93,34 +93,15 @@ let
   );
   label = file: labels.${origin file} + relative file;
   byName = lib.listToAttrs (map (file: lib.nameValuePair (label file) file) dsl);
-  locate = item: item // { file = byName.${item.file}; };
-  leaves = req: req // { unsafe = map locate req.unsafe; };
 in
 {
+  locate = item: item // { file = byName.${item.file}; };
   arguments = lib.concatMap (file: [
     "--source"
     (label file)
     (copy file)
   ]) dsl;
-  restore =
-    report:
-    report
-    // {
-      sources = map (name: byName.${name}) report.sources;
-      forward = leaves report.forward;
-      interior = leaves report.interior;
-      nodes = map (
-        node:
-        node
-        // {
-          location = locate node.location;
-          direct = leaves node.direct;
-          leaves = leaves node.leaves;
-        }
-      ) report.nodes;
-    };
-  # No compiler output is placed in the checkout. Keep the tree construction
-  # lazy: inspecting facts and external requirements never evaluates user code.
+  # Staging stays lazy until a projected module imports a block.
   modules =
     blocks:
     let

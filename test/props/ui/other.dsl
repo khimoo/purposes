@@ -1,1 +1,1 @@
-other <= { test.fonts has "c" }
+other(m) <= { nixos.test.fonts(m) has "c" }

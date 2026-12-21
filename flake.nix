@@ -51,11 +51,6 @@
             ${pkgs.python3}/bin/python ${self}/test/cli.py ${self.packages.${system}.default}/bin/purposes
             touch "$out"
           '';
-        requirements = import ./test/requirements.nix {
-          inherit (self.lib) publicRequirements requirementsCheck;
-          inherit (self.lib.forSystem system) compile;
-          pkgs = nixpkgs.legacyPackages.${system};
-        };
         backend = import ./test/backend.nix {
           inherit (self.lib.forSystem system) compile;
           pkgs = nixpkgs.legacyPackages.${system};

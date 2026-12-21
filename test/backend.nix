@@ -2,33 +2,24 @@
 let
   inherit (pkgs) lib;
   fails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
-  rejected = plan: fails { inherit (plan) facts module; };
-  count = value: lib.count (x: x == value);
   sorted = lib.sort lib.lessThan;
-  fact = op: path: value: { inherit op path value; };
 
-  scope =
-    let
-      list =
-        type:
-        lib.mkOption {
-          type = lib.types.listOf type;
-          default = [ ];
-        };
-    in
-    {
-      fonts = list lib.types.str;
-      packages = list lib.types.package;
-      log = list lib.types.str;
-      bluetooth = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-      };
+  list =
+    type:
+    lib.mkOption {
+      type = lib.types.listOf type;
+      default = [ ];
     };
-  assertions = lib.mkOption {
-    type = lib.types.listOf lib.types.attrs;
-    default = [ ];
+  scope = {
+    fonts = list lib.types.str;
+    packages = list lib.types.package;
+    log = list lib.types.str;
+    bluetooth = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+    };
   };
+  assertions = list lib.types.attrs;
   # A system whose homes are submodules, like Home Manager's NixOS module.
   evaluateFor =
     target: modules:
@@ -38,18 +29,10 @@ let
         {
           options = {
             inherit assertions;
-            test = scope // {
-              accounts = lib.mkOption {
-                type = lib.types.attrsOf (
-                  lib.types.submodule {
-                    options.groups = lib.mkOption {
-                      type = lib.types.listOf lib.types.str;
-                      default = [ ];
-                    };
-                  }
-                );
-                default = { };
-              };
+            test = scope;
+            users.users = lib.mkOption {
+              type = lib.types.attrsOf (lib.types.submodule { options.extraGroups = list lib.types.str; });
+              default = { };
             };
             home-manager.users = lib.mkOption {
               type = lib.types.attrsOf (
@@ -84,27 +67,8 @@ let
     }).config;
   passes = config: builtins.all (a: a.assertion) config.assertions;
 
-  plan =
-    select:
-    compile {
-      from = [ ./backend ];
-      inherit select;
-    };
-  desktop = plan [
-    "editor"
-    "desktop"
-  ];
-  good = evaluate [ desktop.module ];
-  changed = evaluate [
-    desktop.module
-    {
-      test.fonts = lib.mkForce [
-        "a"
-        "a"
-        "b"
-      ];
-    }
-  ];
+  backend = compile { from = [ ./backend ]; };
+  office = evaluate [ (backend.nixos "office") ];
   # The package set of the target, not of the compiler, resolves references.
   otherTarget = evaluateFor (
     pkgs
@@ -112,49 +76,14 @@ let
       hello = pkgs.git;
       git = pkgs.hello;
     }
-  ) [ desktop.module ];
-  mixer = plan [
-    "mixer"
-    "audio"
-  ];
-  mixed = evaluate [ mixer.module ];
-  audioRecord = lib.findFirst (
-    u: lib.hasInfix "import ./audio.nix" u.code
-  ) (throw "no record for audio.nix") mixer.unsafe;
-  twice = plan [ "twice" ];
-  twiceConfig = evaluate [ twice.module ];
-  forced = evaluate [ (plan [ "forced" ]).module ];
+  ) [ (backend.nixos "office") ];
+  studio = evaluate [ (backend.nixos "studio") ];
+  stage = evaluate [ (backend.nixos "stage") ];
+  overridden = evaluate [ (backend.nixos "overridden") ];
 
   # Which files an unsafe block can reach.
-  probe =
-    from:
-    (evaluate [
-      (compile {
-        inherit from;
-        select = [ "probe" ];
-      }).module
-    ]).test.log;
-  explicit = compile {
-    from = [
-      ./backend/shared/relative.nix
-      ./backend/audio/audio.nix
-      ./backend/audio/audio.dsl
-      ./backend/rules.dsl
-    ];
-    select = [ "audio" ];
-  };
-  overlapping = compile {
-    from = [
-      ./backend/rules.dsl
-      ./backend/audio
-      ./backend
-      ./backend/audio/audio.dsl
-    ];
-    select = [
-      "audio"
-      "mixer"
-    ];
-  };
+  probe = from: (evaluate [ ((compile { inherit from; }).nixos "lab") ]).test.log;
+  studioLog = from: sorted (evaluate [ ((compile { inherit from; }).nixos "studio") ]).test.log;
 
   # A source tree in a store object of its own, as from another flake input. Its
   # rules.dsl and shared/relative.nix have the same relative paths as ours.
@@ -166,201 +95,144 @@ let
         name = "purposes-foreign";
       }
     );
-  foreign =
-    from:
+  visitorLog = from: sorted (evaluate [ ((compile { inherit from; }).nixos "visitor") ]).test.log;
+
+  # Lists keep their order and types. A string stays data, whatever it spells in
+  # Nix or in a shell.
+  payload = [
+    "\"; \${throw \"interpolated\"} ''\\ $(false) `false`"
+    1
+    "1"
+    true
+    [ "a" ]
+  ];
+  scoped = compile {
+    from = [ ./scopes ];
+    facts = { inherit payload; };
+  };
+  machine = name: evaluate [ (scoped.nixos name) ];
+  family = machine "family";
+  merged = machine "merged";
+  notices = machine "notices";
+  labels = machine "labels";
+  forcedHome = machine "overridden";
+  badges = machine "badges";
+  badgesHome = evaluateHome [ (scoped.standalone "badges" "alice") ];
+
+  # One rule for machine m and user alice, from the given clauses.
+  program =
+    clauses:
     compile {
-      inherit from;
-      select = [
-        "foreign"
-        "audio"
+      from =
+        /.
+        + builtins.unsafeDiscardStringContext (
+          builtins.toFile "case.dsl" ''
+            case(m, u) <= {
+              ${clauses}
+            }
+            select { case(m, alice) }
+          ''
+        );
+    };
+  fence = code: "```nix\n${code}\n```";
+
+  workstation =
+    (lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        ((import ../examples/users.nix { inherit compile; }).nixos "workstation")
+        {
+          options = {
+            inherit assertions;
+            programs = lib.mkOption { type = lib.types.attrs; };
+            virtualisation = lib.mkOption { type = lib.types.attrs; };
+            users.users = lib.mkOption { type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything); };
+            home-manager.users = lib.mkOption {
+              type = lib.types.attrsOf (
+                lib.types.submoduleWith {
+                  specialArgs = { inherit pkgs; };
+                  modules = [ { _module.freeformType = lib.types.attrsOf lib.types.anything; } ];
+                }
+              );
+            };
+          };
+        }
       ];
-    };
-  foreignFirst = foreign [
-    foreignTree
-    ./backend
-  ];
-  foreignLast = foreign [
-    ./backend
-    foreignTree
-  ];
-  foreignConfig = evaluate [ foreignFirst.module ];
+    }).config;
 
-  home = name: [
-    "home-manager"
-    "users"
-    name
-  ];
-  argsOf = name: {
-    user = name;
-    system.path = [ ];
-    account.path = [
-      "test"
-      "accounts"
-      name
-    ];
-    hm.path = home name;
-  };
-  as = name: select: {
-    inherit select;
-    args = argsOf name;
-  };
-  mapped =
-    selections:
+  worldWith =
+    server:
     compile {
-      from = [ ./mapped ];
-      inherit selections;
+      from = [ ./world ];
+      facts = {
+        address.server = server;
+      };
     };
-  two = mapped [
-    (as "alice" [
-      "greet"
-      "greet_home"
-      ''font("a")''
-      ''join("audio")''
-    ])
-    (as "bob" [
-      "greet"
-      ''font("b")''
-    ])
-  ];
-  twoConfig = evaluate [ two.module ];
-  twoHomes = twoConfig.home-manager.users;
-  # The list comes from one selection and its members from others.
-  merged = evaluate [
-    (mapped [
-      (as "alice" [ ''system_font("b")'' ])
-      (as "bob" [ "system_fonts" ])
-      (as "carol" [ ''system_font("b")'' ])
-    ]).module
-  ];
-  # A variable and a literal path can lead to one option.
-  aliased = evaluate [
-    (mapped [
-      (as "alice" [ ''join("audio")'' ])
-      (as "bob" [ ''alice_groups("audio")'' ])
-    ]).module
-  ];
-  forcedHome = evaluate [ (mapped [ (as "alice" [ "forced_home" ]) ]).module ];
-  partlyEmpty = mapped [
-    (as "alice" [ ])
-    (as "bob" [ "tools" ])
-  ];
-
-  # Values distinguish uses of one block at one destination.
-  announced = mapped [
-    (as "alice" [
-      "announce_twice"
-      "badges"
-    ])
-    (as "bob" [ "announce" ])
-    (as "alice" [
-      "announce"
-      ''badge("b")''
-    ])
-  ];
-  announcedConfig = evaluate [ announced.module ];
-  labelled = evaluate [
-    (mapped [
-      (as "alice" [ "labels" ])
-      (as "bob" [ "labels" ])
-    ]).module
-  ];
-  # A value stays data, whatever it spells in Nix.
-  hostile = "\"; \${throw \"interpolated\"} ''\\";
-  quoted = compile {
-    from = [ ./mapped ];
-    select = [ "announce" ];
-    args.user = hostile;
-  };
-  withArgs =
-    args:
-    compile {
-      from = [ ./mapped ];
-      select = [ "announce" ];
-      inherit args;
-    };
-
-  standalone =
-    select:
-    compile {
-      from = [ ./mapped ];
-      inherit select;
-      args = argsOf "alice";
-      localRoot = home "alice";
-    };
-  alone = standalone [
-    "greet_home"
-    ''join("audio")''
-  ];
-  aloneConfig = evaluateHome [ alone.module ];
-
-  users = import ../examples/users.nix { inherit compile; };
+  world = worldWith "builder";
+  client = evaluate [ (world.nixos "client") ];
+  server = evaluate [ (world.nixos "server") ];
+  mac = evaluateHome [ (world.standalone "mac" "alice") ];
 in
-assert desktop.unsafe == [ ];
+# An exact list keeps its order and repetitions, and the assertions see a change.
 assert
-  desktop.selected == [
-    "desktop"
-    "editor"
-  ];
-assert builtins.length desktop.plans == 1;
-assert
-  good.test.fonts == [
+  office.test.fonts == [
     "a"
     "b"
     "a"
   ];
 assert
-  good.test.packages == [
+  office.test.packages == [
     pkgs.hello
     pkgs.git
   ];
-assert passes good;
-assert !(passes changed);
+assert passes office;
+assert
+  !(passes (evaluate [
+    (backend.nixos "office")
+    {
+      test.fonts = lib.mkForce [
+        "a"
+        "a"
+        "b"
+      ];
+    }
+  ]));
 assert
   otherTarget.test.packages == [
     pkgs.git
     pkgs.hello
   ];
 assert passes otherTarget;
-assert rejected (plan [
-  "editor"
-  "other"
-]);
 
 # Rules that share a definition place it once, and it keeps its relative imports.
 assert
-  sorted mixed.test.log == [
+  sorted studio.test.log == [
     "audio"
     "bluetooth"
     "relative"
   ];
 assert
-  sorted mixed.test.fonts == [
+  sorted studio.test.fonts == [
     "a"
     "z"
   ];
-assert mixed.test.bluetooth && passes mixed;
-assert builtins.length mixer.unsafe == 2;
-assert audioRecord.path == [ ];
-assert baseNameOf audioRecord.file == "audio.dsl";
-assert builtins.isInt audioRecord.line && builtins.isInt audioRecord.column;
+assert studio.test.bluetooth && passes studio;
+# Two blocks are two definitions, even with equal text. The module system still
+# includes the path that both import once.
 assert
-  sorted (evaluate [ audioRecord.module ]).test.log == [
+  sorted stage.test.log == [
+    "audio"
     "audio"
     "relative"
   ];
-# Two blocks are two definitions, even with equal text. The module system still
-# includes the path that both import once.
-assert builtins.length twice.unsafe == 2;
-assert count "audio" twiceConfig.test.log == 2;
-assert count "relative" twiceConfig.test.log == 1;
 # The assertions check the value after an unsafe module has changed it.
 assert
-  forced.test.fonts == [
+  overridden.test.fonts == [
     "a"
     "b"
   ];
-assert forced.test.log == [ "forced" ];
-assert !(passes forced);
+assert overridden.test.log == [ "forced" ];
+assert !(passes overridden);
 
 # Only files that from covers are available, and none is imported by itself.
 assert probe [ ./backend/audio/probe.dsl ] == [ "absent" ];
@@ -371,267 +243,262 @@ assert
   ] == [ "present" ];
 assert probe [ ./backend ] == [ "present" ];
 assert
-  sorted (evaluate [ explicit.module ]).test.log == [
-    "audio"
-    "bluetooth"
-    "relative"
-  ];
-assert overlapping.facts == mixer.facts;
-assert builtins.length overlapping.unsafe == builtins.length mixer.unsafe;
-assert sorted (evaluate [ overlapping.module ]).test.log == sorted mixed.test.log;
-assert rejected (compile {
+  studioLog [
+    ./backend/shared/relative.nix
+    ./backend/audio/audio.nix
+    ./backend/audio/audio.dsl
+    ./backend/rules.dsl
+  ] == sorted studio.test.log;
+# Paths that overlap contribute each file once.
+assert
+  studioLog [
+    ./backend/rules.dsl
+    ./backend/audio
+    ./backend
+    ./backend/audio/audio.dsl
+  ] == sorted studio.test.log;
+assert fails (compile {
   from = [ ./missing ];
-  select = [ "editor" ];
 });
-assert rejected (compile {
+# A link is refused as a DSL file and as a file that a block imports.
+assert fails (compile {
   from = [ ./links/source ];
-  select = [ "linked" ];
+});
+assert fails (compile {
+  from = [ ./links/module ];
 });
 
 # Trees share one namespace, but each keeps its own files.
 assert
-  sorted foreignConfig.test.log == [
+  visitorLog [
+    foreignTree
+    ./backend
+  ] == [
     "audio"
     "bluetooth"
     "foreign"
     "relative"
   ];
 assert
-  sorted (evaluate [ foreignLast.module ]).test.log == sorted foreignConfig.test.log;
+  visitorLog [
+    ./backend
+    foreignTree
+  ] == visitorLog [
+    foreignTree
+    ./backend
+  ];
 
-# Each selection reaches its own home, and shared system modules apply once.
-assert twoHomes.alice.test.fonts == [ "a" ];
-assert twoHomes.bob.test.fonts == [ "b" ];
+# Each user reaches their own home, and shared system modules apply once.
+assert family.home-manager.users.alice.test.fonts == [ "a" ];
+assert family.home-manager.users.bob.test.fonts == [ "b" ];
 # greet and greet_home hold separate blocks.
 assert
-  twoHomes.alice.test.log == [
+  family.home-manager.users.alice.test.log == [
     "home of alice"
     "home of alice"
   ];
-assert twoHomes.bob.test.log == [ "home of bob" ];
-assert builtins.elem pkgs.hello twoHomes.alice.test.packages;
-assert !(builtins.elem pkgs.hello twoHomes.bob.test.packages);
-assert twoConfig.test.log == [ "system" ];
-assert twoConfig.test.bluetooth;
-assert twoConfig.test.accounts.alice.groups == [ "audio" ];
-assert !(twoConfig.test.accounts ? bob);
-assert passes twoConfig;
-assert builtins.elem (fact "set" (home "bob" ++ [
-  "test"
-  "fonts"
-]) [ "b" ]) two.facts;
-assert builtins.length (builtins.filter (u: u.path == [ ]) two.unsafe) == 1;
-assert builtins.length (builtins.filter (u: u.path == home "alice") two.unsafe) == 2;
-assert builtins.length (builtins.filter (u: u.path == home "bob") two.unsafe) == 1;
+assert family.home-manager.users.bob.test.log == [ "home of bob" ];
+assert builtins.elem pkgs.hello family.home-manager.users.alice.test.packages;
+assert !(builtins.elem pkgs.hello family.home-manager.users.bob.test.packages);
+assert family.test.log == [ "system" ];
+assert family.test.bluetooth;
+# A requirement and an unsafe block for an account meet at one option.
 assert
-  two.selected == [
-    "font"
-    "greet"
-    "greet_home"
-    "join"
-    "tools"
+  sorted family.users.users.alice.extraGroups == [
+    "audio"
+    "video"
   ];
-assert
-  map (p: p.selected) two.plans == [
-    [
-      "font"
-      "greet"
-      "greet_home"
-      "join"
-      "tools"
-    ]
-    [
-      "font"
-      "greet"
-    ]
-  ];
-assert
-  map (p: sorted (map (node: node.call.name) p.report.nodes)) two.plans
-  == map (p: p.selected) two.plans;
+assert !(family.users.users ? bob);
+assert passes family;
 
-# Requirements combine, and conflict, at their concrete paths.
+# Requirements combine at their concrete paths, also from two different keys.
 assert
   merged.test.fonts == [
     "a"
     "b"
   ];
+assert merged.users.users.alice.extraGroups == [ "audio" ];
 assert passes merged;
-assert aliased.test.accounts.alice.groups == [ "audio" ];
-assert passes aliased;
-assert rejected (mapped [
-  (as "alice" [ ''system_font("c")'' ])
-  (as "bob" [ "system_fonts" ])
-]);
-assert rejected (mapped [
-  (as "alice" [ ''join("audio")'' ])
-  (as "bob" [ ''alice_groups("video")'' ])
-]);
-assert rejected (mapped [
-  (as "alice" [ ''font("a")'' ])
-  (as "alice" [ ''font("b")'' ])
-]);
 assert forcedHome.home-manager.users.alice.test.fonts == [ "b" ];
 assert !(passes forcedHome);
-assert rejected (compile {
-  from = [ ./backend ];
-  select = [ "editor" ];
-  selections = [ ];
-});
-
-# One block at one destination applies once per distinct list of values. A file
-# that its code imports by path still applies once.
 assert
-  sorted announcedConfig.test.log == [
-    "announce alice"
-    "announce bob"
-    "common"
-  ];
-assert
-  map (u: u.args) (builtins.filter (u: u.path == [ ]) announced.unsafe) == [
-    [ "alice" ]
-    [ "bob" ]
-  ];
-# The report tells which variables each call needs, with those of its callees.
-assert
-  (lib.findFirst (n: n.call.name == "badges") null (builtins.head announced.plans).report.nodes).required
-  == {
-    hm = "Path";
-    user = "Value";
-  };
-# Values arrive in order, with their types, and before the module arguments.
-assert
-  sorted announcedConfig.home-manager.users.alice.test.log == [
-    ''a of ["alice",2] in alice''
-    ''b of ["alice",2] in alice''
-    "common"
-  ];
-assert
-  sorted (evaluate (map (u: u.module) (builtins.filter (u: u.path == [ ]) announced.unsafe))).test.log
-  == sorted announcedConfig.test.log;
-assert
-  sorted (evaluate [ quoted.module ]).test.log == [
-    "announce ${hostile}"
-    "common"
-  ];
-assert
-  sorted labelled.home-manager.users.alice.test.fonts == [
+  sorted labels.home-manager.users.alice.test.fonts == [
     "alice"
     "shared"
   ];
 assert
-  sorted labelled.home-manager.users.bob.test.fonts == [
+  sorted labels.home-manager.users.bob.test.fonts == [
     "bob"
     "shared"
   ];
-assert rejected (mapped [
-  (as "alice" [ "owner" ])
-  (as "bob" [ "owner" ])
-]);
-assert (evaluate [ (mapped [ (as "bob" [ "owner" ]) ]).module ]).test.fonts == [ "bob" ];
-assert rejected (mapped [ (as "alice" [ "package_argument" ]) ]);
-assert rejected (mapped [ (as "alice" [ "too_many" ]) ]);
 
-# Only plain values and paths can fill a variable.
+# One block at one destination applies once per distinct list of values. A file
+# that its code imports by path still applies once.
+assert
+  sorted notices.test.log == [
+    "announce alice"
+    "announce bob"
+    "common"
+  ];
+# Values arrive in order, with their types, and before the module arguments.
+assert
+  sorted badges.home-manager.users.alice.test.log == [
+    ''a of ["alice",2] in alice''
+    ''b of ["alice",2] in alice''
+    "common"
+  ];
+assert (machine "recorder").test.log == [ (builtins.toJSON payload) ];
+
+# A standalone home receives the modules it would receive inside its machine.
+assert sorted badgesHome.test.log == sorted badges.home-manager.users.alice.test.log;
+assert !(passes (evaluateHome [ (scoped.standalone "overridden" "alice") ]));
+# An unsafe block for the system alone is enough to refuse one.
+assert fails (evaluateHome [ (scoped.standalone "notices" "alice") ]).test.log;
+
+# A requirement needs a known scope, an option and the arguments of its scope.
+assert !fails (program "nixos.test.bluetooth(m) = true, home.test.bluetooth(m, u) = true");
+assert builtins.all (clauses: fails (program clauses)) [
+  "custom.test.bluetooth(m) = true"
+  "custom.test.bluetooth(m, u) = true"
+  "nixos(m) = true"
+  ''nixos.test.bluetooth("") = true''
+  "nixos.test.bluetooth(m, u) = true"
+  "home.test.bluetooth(m) = true"
+];
+# So does an unsafe block, except that it names no option.
+assert
+  !fails (
+    program "nixos.unsafe(m) ${fence "{ }"}, home.unsafe(m, u) ${fence "{ }"}, account.unsafe(m, u) ${fence "{ }"}"
+  );
+assert builtins.all (clause: fails (program "${clause} ${fence "{ }"}")) [
+  "custom.unsafe(m)"
+  "custom.unsafe(m, u)"
+  ''nixos.unsafe("")''
+  "nixos.unsafe(1)"
+  "home.unsafe(m)"
+  ''home.unsafe(m, "")''
+  "home.unsafe(m, [u])"
+  "account.unsafe(m)"
+];
+# Values conflict at one key, or at the option that two keys share.
+assert builtins.all (clauses: fails (program clauses)) [
+  ''nixos.test.fonts(m) = ["a"], nixos.test.fonts(m) = ["b"]''
+  ''nixos.test.fonts(m) = ["a"], nixos.test.fonts(m) has "b"''
+  ''account.extraGroups(m, u) has "a", nixos.users.users.alice.extraGroups(m) = ["b"]''
+];
+# A block takes no package reference, and it must accept all of its values.
+assert fails (program "nixos.unsafe(m, [pkgs.hello]) ${fence "packages: { }"}");
+assert fails
+  (evaluate [
+    ((program "nixos.unsafe(m, 1) ${fence "{ }"}").nixos "m")
+  ]).test.log;
+
+# Only plain values and nested attribute sets of them can be facts.
 assert builtins.all
   (
     value:
-    rejected (withArgs {
-      user = "alice";
-      other = value;
+    fails (compile {
+      from = [ ];
+      facts.address.server = value;
     })
   )
   [
     null
     1.5
-    ./mapped
+    ./scopes
     pkgs.hello
     "${pkgs.hello}"
-    (x: x)
-    { ref = "pkgs.hello"; }
-    [ { path = [ ]; } ]
     [ "${pkgs.hello}" ]
-    { path = "test"; }
-    { path = [ "" ]; }
-    { path = [ 1 ]; }
-    {
-      path = [ ];
-      extra = true;
-    }
+    [ { } ]
+    (x: x)
   ];
-assert
-  !rejected (withArgs {
-    user = "alice";
-    other = [
-      1
-      true
-      [ "a" ]
-    ];
-  });
-assert rejected (compile {
-  from = [ ./mapped ];
-  selections = [ (as "alice" [ "announce" ]) ];
-  args.user = "bob";
-});
 
-# A standalone home applies what lies below localRoot and hands over the rest.
-assert aloneConfig.test.log == [ "home of alice" ];
-assert aloneConfig.test.fonts == [ "a" ];
-assert builtins.elem pkgs.hello aloneConfig.test.packages;
-assert passes aloneConfig;
-assert !aloneConfig.test.bluetooth;
-assert builtins.length alone.external == 2;
-assert builtins.elem (fact "set" [ "test" "bluetooth" ] true) alone.external;
-assert builtins.elem (fact "member" [ "test" "accounts" "alice" "groups" ] "audio") alone.external;
-assert (standalone [ ''font("a")'' ]).external == [ ];
-assert rejected (standalone [ "greet" ]);
-
-# An empty selection reads no source and builds no compiler.
+# Without a selection or without sources, every module is empty.
 assert builtins.all
   (
-    empty:
-    empty.facts == [ ]
-    && empty.selected == [ ]
-    && empty.unsafe == [ ]
-    && (evaluate [ empty.module ]).assertions == [ ]
+    from:
+    let
+      plan = compile { inherit from; };
+      system = evaluate [ (plan.nixos "desktop") ];
+    in
+    system.assertions == [ ]
+    && system.home-manager.users == { }
+    && (evaluateHome [ (plan.standalone "desktop" "alice") ]).assertions == [ ]
   )
   [
-    (compile {
-      from = [ ./missing ];
-      select = [ ];
-      args = throw "read the values of an empty selection";
-    })
-    (compile {
-      from = [ ./missing ];
-      selections = [ ];
-    })
-    (compile {
-      from = [ ./missing ];
-      selections = [ (as "alice" [ ]) ];
-    })
-  ];
-assert
-  map (p: p.selected) partlyEmpty.plans == [
     [ ]
-    [ "tools" ]
+    [ ./scopes/common.nix ]
+    [ ../templates/nixos/props ]
   ];
-assert !((evaluate [ partlyEmpty.module ]).home-manager.users ? alice);
 
-assert builtins.elem (fact "member" [ "users" "users" "alice" "extraGroups" ] "podman") users.facts;
-assert builtins.elem (fact "set" (home "bob" ++ [ "programs" "zsh" "enable" ]) true) users.facts;
-assert builtins.elem (fact "set" (home "bob" ++ [ "programs" "git" "settings" "user" "name" ]) "bob") users.facts;
+# The example gives each user what their own calls ask for.
+assert workstation.virtualisation.podman.enable;
+assert workstation.users.users.alice.extraGroups == [ "podman" ];
+assert !(workstation.users.users.bob ? extraGroups);
+assert workstation.users.users.alice.linger && workstation.users.users.bob.linger;
+assert workstation.home-manager.users.bob.programs.zsh.enable;
+assert workstation.home-manager.users.alice.programs.git.settings.user.name == "alice";
+assert workstation.home-manager.users.bob.programs.git.settings.user.name == "bob";
 assert
-  map (u: { inherit (u) path args; }) users.unsafe == [
-    {
-      path = [ ];
-      args = [ "alice" ];
-    }
-    {
-      path = home "alice";
-      args = [ ];
-    }
-    {
-      path = [ ];
-      args = [ "bob" ];
-    }
+  workstation.home-manager.users.alice.programs.neovim.plugins == [ pkgs.vimPlugins.telescope-nvim ];
+assert !(workstation.home-manager.users.bob.programs ? neovim);
+assert passes workstation;
+
+# One call can configure two machines, and each receives only its own part.
+assert
+  sorted client.test.fonts == [
+    "a"
+    "builder"
   ];
+assert !client.test.bluetooth;
+assert passes client;
+assert server.test.bluetooth;
+assert server.test.fonts == [ ] && server.test.log == [ ];
+assert server.home-manager.users == { } && server.users.users == { };
+assert passes server;
+
+# Homes on one machine stay apart. An unsafe block for a system takes the values
+# after the machine, and one for a home takes none.
+assert
+  builtins.attrNames client.home-manager.users == [
+    "alice"
+    "bob"
+  ];
+assert client.home-manager.users.bob.test.fonts == [ "b" ];
+assert client.home-manager.users.alice.test.log == [ "home of alice" ];
+assert client.home-manager.users.bob.test.log == [ "home of bob" ];
+assert
+  sorted client.test.log == [
+    "alice"
+    "bob"
+  ];
+assert client.users.users.alice.extraGroups == [ "wheel" ];
+assert !(client.users.users ? bob);
+
+# The assertions cover the merged values of the system, its accounts and homes.
+assert builtins.all
+  (
+    change:
+    !(passes (evaluate [
+      (world.nixos "client")
+      change
+    ]))
+  )
+  [
+    { test.fonts = lib.mkForce [ "a" ]; }
+    { users.users.alice.extraGroups = lib.mkForce [ ]; }
+    { home-manager.users.bob.test.fonts = lib.mkForce [ ]; }
+  ];
+
+# A home and the option that embeds it are one path, where requirements combine
+# or conflict. Only the value from Nix differs between the two worlds.
+assert client.home-manager.users.alice.test.fonts == [ "builder" ];
+assert fails (worldWith "other");
+
+# A standalone home cannot leave requirements of its machine unapplied, whether
+# they concern the system or another home. Other machines do not matter.
+assert mac.test.log == [ "home of alice" ];
+assert mac.test.bluetooth && passes mac;
+assert fails (evaluateHome [ (world.standalone "client" "alice") ]).test.log;
+assert fails (evaluateHome [ (world.standalone "laptop" "alice") ]).test.log;
 pkgs.runCommand "purposes-backend" { } "touch $out"
