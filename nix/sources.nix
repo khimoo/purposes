@@ -1,24 +1,18 @@
-{
-  lib,
-  pkgs,
-  from,
-  stage,
-}:
+# Reads the files that `from` covers and isolates them from their neighbours.
+# Everything here happens during evaluation. No derivation is built.
+{ lib, from }:
 let
-  # Establish origin before copying individual files to the store. Outside a flake
-  # absolute paths share the filesystem root, but only named inputs are copied.
+  inherit (builtins) head;
+  rebase = import ./paths.nix;
+
+  # Establish origin before filtering. Outside a flake, absolute paths share the
+  # filesystem root, but only named inputs are copied.
   origin =
     file:
     if lib.hasPrefix "${builtins.storeDir}/" file then
-      let
-        parts = lib.splitString "/" (lib.removePrefix "${builtins.storeDir}/" file);
-      in
-      "${builtins.storeDir}/${builtins.head parts}/"
+      "${builtins.storeDir}/${head (lib.splitString "/" (lib.removePrefix "${builtins.storeDir}/" file))}"
     else
       "/";
-  relative =
-    file:
-    if dirOf file == builtins.storeDir then baseNameOf file else lib.removePrefix (origin file) file;
 
   collect =
     path:
@@ -41,71 +35,78 @@ let
   );
   names = builtins.attrNames files;
   isDSL = lib.hasSuffix ".dsl";
-  copy =
-    file:
-    builtins.path {
-      path = files.${file};
-      name = "purposes-source";
-    };
 
-  # Each fence has its own module file. Two users can import the same code
-  # without either user's destination or values being baked into that file.
-  generated = block: "${relative block.file}.${toString block.line}-${toString block.column}.nix";
-  tree =
-    root: blocks:
+  # The directories above a file, up to and including `base`.
+  ancestors =
+    base: file:
     let
-      assets = builtins.filter (f: origin f == root && !isDSL f) names;
-      entries =
-        map (file: {
-          dest = relative file;
-          src = copy file;
-        }) assets
-        ++ lib.attrValues (
-          builtins.listToAttrs (
-            map (
-              block:
-              lib.nameValuePair (generated block) {
-                dest = generated block;
-                src = builtins.toFile "purposes-module.nix" block.code;
-              }
-            ) blocks
-          )
-        );
+      go = dir: [ dir ] ++ lib.optionals (dir != base && dir != "/") (go (dirOf dir));
     in
-    pkgs.runCommand "purposes-modules" {
-      passAsFile = [ "manifest" ];
-      manifest = builtins.toJSON (
-        map (e: [
-          e.src
-          e.dest
-        ]) entries
-      );
-    } ''${stage} < "$manifestPath"'';
+    go (dirOf file);
+  within = dir: file: dir == "/" || lib.hasPrefix "${dir}/" file;
 
-  # The store name of a flake changes on unrelated edits. Give the compiler
-  # stable relative names and restore the real locations in its report.
-  dsl = builtins.filter isDSL names;
-  roots = lib.unique (map origin dsl);
-  labels = lib.listToAttrs (
-    lib.imap0 (
-      i: root: lib.nameValuePair root (if builtins.length roots == 1 then "" else "source-${toString i}/")
-    ) roots
-  );
-  label = file: labels.${origin file} + relative file;
-  byName = lib.listToAttrs (map (file: lib.nameValuePair (label file) file) dsl);
+  # A copy of one source tree that holds only the covered files. The copy keeps
+  # the directory of each DSL file, because relative paths start there.
+  tree =
+    root: members:
+    let
+      enclosing = dir: if builtins.all (within dir) members then dir else enclosing (dirOf dir);
+      base = enclosing (dirOf (head members));
+      kept = lib.genAttrs (
+        lib.concatMap (ancestors base) members ++ builtins.filter (f: !isDSL f) members
+      ) (_: true);
+    in
+    {
+      inherit base;
+      copy = builtins.path {
+        name = "purposes-source";
+        # A single file in the store has no directory of its own.
+        path = if members == [ root ] then ./. else /. + base;
+        filter =
+          path: type:
+          members != [ root ]
+          && kept ? ${path}
+          && (type != "symlink" || throw "purposes: ${path} is a symbolic link");
+      };
+    };
+  trees = lib.mapAttrs tree (lib.groupBy origin names);
+
+  # Path literal text for the directory of a file in its filtered tree. The
+  # module is a file in the store, so the text starts from the store directory.
+  directory =
+    file:
+    let
+      inherit (trees.${origin file}) base copy;
+      below = lib.removePrefix "/" (lib.removePrefix base (dirOf file));
+      segment =
+        name:
+        if builtins.match "[a-zA-Z0-9._+-]+" name != null then
+          name
+        else
+          "\${${lib.strings.escapeNixString name}}";
+    in
+    "./${baseNameOf copy}/"
+    + lib.concatMapStrings (name: "${segment name}/") (
+      builtins.filter (name: name != "") (lib.splitString "/" below)
+    );
 in
 {
-  locate = item: item // { file = byName.${item.file}; };
-  arguments = lib.concatMap (file: [
-    "--source"
-    (label file)
-    (copy file)
-  ]) dsl;
-  # Staging stays lazy until a projected module imports a block.
-  modules =
-    blocks:
+  sources = map (
+    file:
     let
-      trees = lib.mapAttrs tree (lib.groupBy (block: origin block.file) blocks);
+      text = builtins.readFile files.${file};
     in
-    block: import "${trees.${origin block.file}}/${generated block}";
+    if builtins.hasContext text then
+      throw "purposes: ${file} refers to a store path"
+    else
+      {
+        name = file;
+        inherit text;
+      }
+  ) (builtins.filter isDSL names);
+
+  # The value of a block's code. The store file refers to the tree, so the files
+  # that the code imports live as long as the module does.
+  load =
+    block: import (builtins.toFile "purposes-module.nix" (rebase (directory block.file) block.code));
 }

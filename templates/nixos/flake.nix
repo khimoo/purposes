@@ -10,10 +10,8 @@
     inputs@{ nixpkgs, ... }:
     let
       system = "x86_64-linux";
-      # The machine that evaluates this flake runs the compiler.
-      purposes = inputs.purposes.lib.forSystem system;
       # The DSL files hold the selection.
-      plan = purposes.compile { from = [ ./props ]; };
+      plan = inputs.purposes.lib.compile { from = [ ./props ]; };
     in
     {
       packages.${system}.purposes = inputs.purposes.packages.${system}.default;

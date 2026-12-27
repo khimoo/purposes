@@ -5,56 +5,46 @@
     { self, nixpkgs }:
     let
       inherit (nixpkgs) lib;
-      systems = lib.genAttrs [
-        "x86_64-linux"
-        "aarch64-linux"
-        "aarch64-darwin"
-        "x86_64-darwin"
-      ];
+      eachSystem =
+        f:
+        lib.genAttrs [
+          "x86_64-linux"
+          "aarch64-linux"
+          "aarch64-darwin"
+          "x86_64-darwin"
+        ] (system: f nixpkgs.legacyPackages.${system});
     in
     {
       templates.default = {
         path = ./templates/nixos;
         description = "Add purposes alongside an existing NixOS configuration";
       };
-      lib = import ./nix { inherit nixpkgs; };
-      packages = systems (system: {
-        default = (self.lib.forSystem system).compiler;
+      lib = import ./nix { inherit lib; };
+      packages = eachSystem (pkgs: {
+        default = import ./cli { inherit pkgs; };
       });
-      checks = systems (system: {
-        conformance =
-          let
-            pkgs = nixpkgs.legacyPackages.${system};
-          in
-          pkgs.runCommand "purposes-conformance" { } ''
-            ${pkgs.python3}/bin/python ${./test/conformance.py} ${
-              self.packages.${system}.default
-            }/bin/purposes ${./spec/cases.json}
+      checks = eachSystem (
+        pkgs:
+        let
+          purposes = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          python = lib.getExe pkgs.python3;
+        in
+        {
+          conformance = pkgs.runCommand "purposes-conformance" { } ''
+            ${python} ${./test/conformance.py} ${purposes} ${./spec/cases.json}
             touch "$out"
           '';
-        library =
-          let
-            pkgs = nixpkgs.legacyPackages.${system};
-          in
-          pkgs.runCommand "purposes-library" { nativeBuildInputs = [ pkgs.ghc ]; } ''
-            ghc --make -Wall -Werror -i${./src} -outputdir build ${./test/Library.hs} -o library-api
-            ./library-api
-            ghc --make -Wall -Werror -i${./src} -outputdir build ${./examples/Library.hs} -o example
-            ./example
+          cli = pkgs.runCommand "purposes-cli" { LANG = "C.UTF-8"; } ''
+            ${python} ${self}/test/cli.py ${purposes}
             touch "$out"
           '';
-        cli =
-          let
-            pkgs = nixpkgs.legacyPackages.${system};
-          in
-          pkgs.runCommand "purposes-cli" { LANG = "C.UTF-8"; } ''
-            ${pkgs.python3}/bin/python ${self}/test/cli.py ${self.packages.${system}.default}/bin/purposes
-            touch "$out"
-          '';
-        backend = import ./test/backend.nix {
-          inherit (self.lib.forSystem system) compile;
-          pkgs = nixpkgs.legacyPackages.${system};
-        };
-      });
+          laws = import ./test/laws.nix { inherit pkgs; };
+          backend = import ./test/backend.nix {
+            inherit pkgs;
+            inherit (self.lib) compile;
+          };
+          no-ifd = import ./test/no-ifd.nix { inherit pkgs self; };
+        }
+      );
     };
 }

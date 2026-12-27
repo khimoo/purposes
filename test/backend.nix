@@ -82,8 +82,9 @@ let
   overridden = evaluate [ (backend.nixos "overridden") ];
 
   # Which files an unsafe block can reach.
-  probe = from: (evaluate [ ((compile { inherit from; }).nixos "lab") ]).test.log;
-  studioLog = from: sorted (evaluate [ ((compile { inherit from; }).nixos "studio") ]).test.log;
+  logOf = machine: from: sorted (evaluate [ ((compile { inherit from; }).nixos machine) ]).test.log;
+  probe = logOf "lab";
+  studioLog = logOf "studio";
 
   # A source tree in a store object of its own, as from another flake input. Its
   # rules.dsl and shared/relative.nix have the same relative paths as ours.
@@ -95,7 +96,7 @@ let
         name = "purposes-foreign";
       }
     );
-  visitorLog = from: sorted (evaluate [ ((compile { inherit from; }).nixos "visitor") ]).test.log;
+  visitorLog = logOf "visitor";
 
   # Lists keep their order and types. A string stays data, whatever it spells in
   # Nix or in a shell.
@@ -260,6 +261,26 @@ assert
 assert fails (compile {
   from = [ ./missing ];
 });
+# Relative paths in a block start at its DSL file, in every form that Nix has for
+# them. Text in a string or a comment that looks like a path stays as it is.
+assert
+  logOf "box" [
+    (./paths + "/a b/paths.dsl")
+    (./paths + "/a b/sub")
+    ./paths/shared
+  ] == sorted [
+    "one"
+    "one"
+    "one"
+    "one"
+    "./sub/one.txt one \$\${./x} \${./x} world"
+    "../shared \${./x} '' two"
+    "2"
+    "isolated"
+    "context"
+    "path"
+    "module"
+  ];
 # A link is refused as a DSL file and as a file that a block imports.
 assert fails (compile {
   from = [ ./links/source ];
