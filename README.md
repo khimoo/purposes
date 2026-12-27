@@ -26,8 +26,7 @@ select { example(desktop) }
 In the `let` of your outputs, compile a plan.
 
 ```nix
-purposes = inputs.purposes.lib.forSystem "x86_64-linux";
-plan = purposes.compile { from = [ ./props ]; };
+plan = inputs.purposes.lib.compile { from = [ ./props ]; };
 ```
 
 Then add `(plan.nixos "desktop")` to the `modules` list of your `nixosSystem`.
@@ -53,9 +52,8 @@ the system with its assertions. This leaves the running system untouched.
 nix eval --raw .#nixosConfigurations.local.config.system.build.toplevel.drvPath
 ```
 
-The first evaluation builds the compiler, which may fetch GHC. Evaluation reads
-the compiler's report through import from derivation (IFD). Nix reuses the
-compiler when you edit the DSL.
+The compiler is written in Nix, so evaluation fetches no other compiler and
+builds nothing. It also works where import from derivation (IFD) is disabled.
 
 ## Two reasons to install Git
 
@@ -220,12 +218,11 @@ it in one rule and call that rule.
 
 ## Use the plan in Nix
 
-`purposes.lib.forSystem system` provides `compile` and the `compiler` package.
-Pass the system of the machine that evaluates the flake, because that machine
-runs the compiler.
+`purposes.lib.compile` returns a plan. It takes no system, because it is a pure
+Nix function.
 
 ```nix
-plan = (inputs.purposes.lib.forSystem "x86_64-linux").compile {
+plan = inputs.purposes.lib.compile {
   from = [ ./props ];
   facts = {
     address.desktop = "desktop.example";
@@ -286,6 +283,11 @@ every module of the plan.
 [users.dsl](examples/users.dsl) and [users.nix](examples/users.nix) form a
 complete example with two users on one machine.
 
+**`purposes.lib.analyze`** takes the same arguments and returns the
+[report](#use-the-command-line) of the command line as an attribute set. Its
+optional lists `candidates` and `have` hold strings in the syntax of
+`--candidate` and `--have`.
+
 ## Why the same rules answer two questions
 
 For a concrete call `c`, let `r(c)` collect its direct requirements and
@@ -330,7 +332,8 @@ Galois connection.
 
 ## Use the command line
 
-The CLI compiles DSL files without evaluating Nix and writes a JSON report.
+The CLI compiles DSL files and writes a JSON report. It never evaluates the code
+of `unsafe` blocks.
 
 ```sh
 nix run github:khimoo/purposes -- props
@@ -381,9 +384,8 @@ call that needs one is never `satisfied`.
 | Evaluate | The backend assigns requirements to targets and rejects conflicts. The module system merges all modules, resolves `pkgs.*` and checks assertions | Evaluated for the target |
 | Build and activate | Nix builds the system, then you activate it | The target |
 
-An x86-64 desktop can thus compile the plan for an ARM server. Pass the
-desktop's system to `forSystem` and the server's to `nixosSystem`. Create the
-plan in the outputs scope. Facts computed from the `config` of a system that the
+An x86-64 desktop can thus compile the plan for an ARM server. Only
+`nixosSystem` needs the server's system. Create the plan in the outputs scope. Facts computed from the `config` of a system that the
 plan configures make evaluation circular.
 
 The backend derives assertions from the requirements and checks them against the
@@ -397,16 +399,24 @@ These points remain yours.
 - **The premises.** Selecting a purpose is your statement that the machine can serve it, for example that a display is connected. Nothing checks that statement.
 - **Everything outside the plan.** NixOS defaults, other modules and the effects of enabling a service can still change. Whether a service works on your network needs its own test.
 - **Unsafe blocks.** Treat a DSL file with an `unsafe` clause as Nix code. The compiler runs none of it, but evaluation runs every block that the selection reaches, with the full power of the module system. The compiler tracks which calls need a block and detects no conflicts inside it. The assertions catch a block that changes a declared requirement. They do not stop one that redefines `assertions` or acts outside option values. Review each reached block, the files it imports and the values it receives. A string that ends up in a shell script needs quoting there.
-- **Secrets.** Put none in DSL files or `facts`. Nix stores the compiler inputs where every local user can read them.
+- **Secrets.** Put none in DSL files or `facts`. Nix copies flake sources and the resulting configuration into its store, where every local user can read them.
 
 ## Work on Purposes
 
 ```sh
-cabal build all
-cabal test
-cabal run purposes -- examples/purposes.dsl
+nix run . -- examples/purposes.dsl
 nix flake check
 ```
 
-`nix flake check` runs the library, CLI and Nix backend tests and the
-[shared cases](spec/cases.json).
+`nix flake check` runs these checks.
+
+| Check | What it covers |
+| --- | --- |
+| `laws` | The laws of the join and the Galois connection, and the diagnostics |
+| `conformance` | The [shared cases](spec/cases.json) |
+| `cli` | The command line |
+| `backend` | The modules for machines and homes |
+| `no-ifd` | `laws` and `backend` evaluate with IFD disabled |
+
+[AGENTS.md](AGENTS.md) explains which file implements which part of the model,
+and which features the DSL excludes.

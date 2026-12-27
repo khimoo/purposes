@@ -30,7 +30,12 @@ integer   = [ "-" ] digit { digit }
 ```
 
 A string stands in double quotes, with backslash escapes. A `#` outside strings
-and fences starts a comment to the end of the line.
+and fences starts a comment to the end of the line. Letters and digits after the
+first character of a name are those of Unicode. Integers have 64 bits, and
+strings contain no null character, because Nix can represent neither.
+
+A location is a 1-based line and column. Columns count code points, and a tab
+advances to the column after the next multiple of eight.
 
 These restrictions go beyond the grammar.
 
@@ -175,10 +180,11 @@ any requirement or block elsewhere on m. Other machines enter neither module.
 
 Each module emits an exact value once. For an option with only memberships, it
 contributes each member once, and other modules may add elements. It imports each
-block once. It then checks E and M on the final merged values through assertions.
-These checks catch an unsafe module that changes a value in E or M. The module
-remains trusted code. It can set options outside E and M and act outside option
-values.
+block once. A relative path in a block starts at the directory of its DSL file
+and reaches only the files that `from` covers. The module then checks E and M on
+the final merged values through assertions. These checks catch an unsafe module
+that changes a value in E or M. The module remains trusted code. It can set
+options outside E and M and act outside option values.
 
 ## Shared cases
 
@@ -187,3 +193,33 @@ key p. A string term calls a rule. A one-key object specifies a `set` or
 `member` clause. The case selects roots and expects an exact value, an unordered
 collection of members, or a conflict. Values are booleans, strings, small
 integers and lists. Everything else in this document is outside the shared cases.
+
+## Implementation
+
+The implementation consists of Nix functions. Evaluating them builds no
+derivation. Each part of the model has one owner and one mechanism that protects
+it.
+
+| Model | File | What protects it |
+| --- | --- | --- |
+| Join-semilattice (⊔, ⊥, ≤) and F ⊣ G | [galois.nix](../nix/galois.nix) | It knows neither the DSL nor NixOS. `mkJoinSemilattice` derives ≤ from ⊔. One `fromRelation` instance yields F, G, G ∘ F and F ∘ G. |
+| Normal form (E, M ∖ L(E), U) and conflicts | [algebra.nix](../nix/algebra.nix) | Only constructors build requirements. Every operation rejects a value without the tag or with M ∩ L(E) ≠ ∅. |
+| Order and equality of values | [value.nix](../nix/value.nix) | One encoding defines both. |
+| Grammar and locations | [lexer.nix](../nix/lexer.nix), [parser.nix](../nix/parser.nix) | Diagnostics are data that tests compare. |
+| W, static checks, C and r(c) | [ground.nix](../nix/ground.nix) | W is complete before grounding starts. r(c) is a join over an acyclic graph. |
+| `forward`, `closure`, `satisfied`, `interior` | [analysis.nix](../nix/analysis.nix) | All four come from the same connection. |
+| Projection to option paths and assertions | [backend.nix](../nix/backend.nix) | Concrete paths become keys of the same algebra, which detects conflicts again. |
+| Isolation of sources | [sources.nix](../nix/sources.nix), [paths.nix](../nix/paths.nix) | Blocks see a filtered copy of the source tree. |
+| The laws | [laws.nix](../test/laws.nix) | It checks every triple of sample requirements, and every subset of a grounded graph against sample evidence. |
+
+### What the DSL excludes
+
+F has a right adjoint iff F(∅) = ⊥ and F(A ∪ B) = F(A) ⊔ F(B). Suppose that
+selecting c₂ could exclude a package that c₁ requires, or override its value.
+Then F({c₁}) ≤ F({c₁, c₂}) would fail, and no G could complete the connection.
+Adding a purpose could then break another one.
+
+The DSL therefore has no exclusion, no override and no priority. These belong to
+the module system below it, for example as `lib.mkForce` or `lib.mkDefault` in a
+host module or an `unsafe` block. The assertions report such a module if it
+changes a declared requirement.
