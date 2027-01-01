@@ -148,9 +148,13 @@ target, and the backend consumes them.
 | `home.programs.git.enable(m, u)` | `programs.git.enable` in the home of `u` on `m` |
 | `account.extraGroups(m, u)` | `users.users.<u>.extraGroups` on `m` |
 
-Each component of an option name must be a DSL name. To set an option such as
-`services.nginx.virtualHosts."example.com"`, write a
-[Nix module](#write-a-nix-module-in-a-rule).
+As in Nix, quote a component that is not a DSL name:
+
+````text
+nixos.boot.kernel.sysctl."vm.swappiness"(m) = 180
+````
+
+The first component names the scope and takes no quotes.
 
 Only the Nix backend gives these names a meaning. To the compiler, `m` and `u`
 are ordinary arguments, so `shell(desktop, alice)` and `shell(desktop, bob)` are
@@ -371,7 +375,8 @@ requirements from `--have`.
 | `interior` | `F(G(H))`: the part of `H` that supports satisfied calls |
 | `nodes` | Each reached call with its rule's location, the calls it makes, and its `direct` and `transitive` requirements |
 
-Each set of requirements lists its `settings` and its `unsafe` blocks. The CLI
+Each set of requirements lists its `settings` and its `unsafe` blocks. An
+`option` in the report has quotes where the DSL needs them. The CLI
 reports conflicts and unknown scopes such as `custom.unsafe(m)` without failing.
 The Nix backend rejects them. The CLI never probes the running host. `--have` cannot supply an unsafe block, so a
 call that needs one is never `satisfied`.

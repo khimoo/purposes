@@ -180,6 +180,12 @@ def values(source):
         setting("member", "p", ["box"], 2), setting("member", "p", ["other"], 2),
     ])
 
+    # The report can tell a dot inside a segment from a separator.
+    source.write_text('a(m) <= { p."q.r"."s"(m) = 1, p.q.r.s(m) = 2 }\nselect { a(box) }\n', encoding="utf-8")
+    assert output(source, *have('p."q.r".s(box) = 1'))["forward"]["settings"] == [
+        setting("set", "p.q.r.s", ["box"], 2), setting("set", 'p."q.r".s', ["box"], 1),
+    ]
+
     # Only a parameter of the enclosing rule gives a bare name another meaning.
     source.write_text(
         'a(m, user) <= { b(user), x(m, "user") = [user, "user", [other], true, "true"] }\n'
@@ -347,7 +353,7 @@ def arguments(source):
     failure([source, "--candidate", "missing(box)"], "undefined call missing")
     failure([source, "--candidate", "a(b(box))"], "--candidate")
     for evidence in (
-        "a(box)", "x = 1", "x(box) = f(box)", 'x."y.z"(box) = 1', "nixos.unsafe(box) ```nix\n{ }\n```",
+        "a(box)", "x = 1", "x(box) = f(box)", '"x".y(box) = 1', "nixos.unsafe(box) ```nix\n{ }\n```",
     ):
         failure([source, "--have", evidence], "--have")
     for bad in ([], [source, "a(box)"], ["--props", source, "a(box)"], [source, "--unknown"]):

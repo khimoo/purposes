@@ -128,7 +128,7 @@ let
     in
     assert lib.assertMsg (
       place.rest == [ ] && option != [ ]
-    ) "purposes: invalid option or argument count for ${lib.concatStringsSep "." segments}";
+    ) "purposes: invalid option or argument count for ${lib.showOption segments}";
     {
       inherit (s) op value;
       inherit (place) machine;

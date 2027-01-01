@@ -72,6 +72,7 @@ let
     (fact "p(m) has pkgs.a.b")
     (fact "p(other) has 1")
     (fact "q(m) = [1]")
+    (fact ''p."q.r"(m) has 1'')
     (algebra.embed (block 1))
     (join (algebra.embed (block 2)) one)
   ];
@@ -370,6 +371,9 @@ let
       "select { b }" = "undefined call b";
       "f(x) = 1\nf(x) = 1\nf(x) = 2" = "a.dsl:3:1: conflicting fact f(\"x\") (also at a.dsl:2:1)";
       "a <= {p(m) = f(x)} select { a }" = "a.dsl:1:14: undefined fact f(\"x\")";
+      "a(m) <= { p.\"unsafe\"(m) ```nix\n{ }\n``` }" =
+        "a.dsl:1:25: unexpected \"```nix\"; expecting \"=\" or has";
+      "a <= { p.\"q.r\"(1) = 1 } select { a }" = "expected string arguments for p.\"q.r\"";
       "a <= { p = }" = "a.dsl:1:10: unexpected \"=\"; expecting comma or newline";
       # Columns count characters, and a tab leads to the next multiple of 8.
       "a(m) <= {\n  p(\"雪雪\") = \"é\", }\n\t@" = "a.dsl:3:9: unexpected \"@\"";
@@ -390,6 +394,17 @@ let
     assert equal "bare string in a query" (parser.parseCall "a(\"x\")") (parser.parseCall "a(x)");
     assert equal "bare string in a requirement" (value "\"x\"") (value "x");
     assert equal "both forms of membership" (fact "p(m) has [1, x]") (fact "[1\nx,] in p ( m )");
+    assert equal "a quoted segment denotes its text" (fact "p.q(m) has 1") (fact ''1 in p."q"(m)'');
+    assert forAll [ "p.q.r(m) = 1" ''p."q"."r"(m) = 1'' ] (
+      other:
+      !below (fact other) (fact ''p."q.r"(m) = 1'') && !below (fact ''p."q.r"(m) = 1'') (fact other)
+    );
+    assert forAll [
+      ''"p".q(m) = 1''
+      ''p."q" = 1''
+      ''p(m) = pkgs."a"''
+      ''pkgs."a" in p(m)''
+    ] (text: (parser.parseRequirement text) ? error);
     assert equal "escapes" "# \"\\ \tA雪AB\n" (value ''
       "# \"\\ \t\65\38634\x41\&B\
                \\n"'');

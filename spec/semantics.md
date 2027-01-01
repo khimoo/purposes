@@ -14,7 +14,7 @@ selection = "select" "{" items(call) "}"
 clause    = call | setting | unsafe
 call      = name [ arguments ]
 setting   = option "=" value | option "has" value | value "in" option
-option    = name { "." name } arguments
+option    = name { "." ( name | string ) } arguments
 unsafe    = name "." "unsafe" arguments fence
 
 value     = "true" | "false" | integer | string | name | lookup | package | list
@@ -96,7 +96,9 @@ symbolic path, and only a target module resolves them against its package set.
 ## Requirements
 
 A **key** is an option name together with its tuple of arguments. Options with
-equal names and different arguments are independent.
+equal names and different arguments are independent. An option name is a list of
+segments, and a quoted segment denotes its text. Hence `p."q"` and `p.q` are
+identical, while `p."q.r"` and `p.q.r` differ.
 
 Represent a requirement R by three finite sets.
 

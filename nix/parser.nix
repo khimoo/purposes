@@ -13,12 +13,17 @@ let
     ;
   lexer = import ./lexer.nix;
   result = import ./result.nix;
+  value = import ./value.nix;
 
   locate = file: token: {
     inherit file;
     inherit (token) line column;
   };
   showLocation = l: "${l.file}:${toString l.line}:${toString l.column}";
+  # As the DSL spells it, so that a dot inside a segment stays visible.
+  showOption =
+    segments:
+    builtins.concatStringsSep "." (map (s: if lexer.isName s then s else value.quote s) segments);
 
   parserFor =
     file: text:
@@ -112,6 +117,20 @@ let
           else
             yield [ first ] next
         );
+      # Every segment after the scope may be a string, because Nix attribute
+      # names can hold characters that DSL names cannot.
+      optionPath =
+        i:
+        let
+          segment = at: if is "string" at then yield (token at).value (at + 1) else name at;
+          others =
+            at:
+            if is "." at then
+              andThen (segment (at + 1)) (first: next: andThen (others next) (rest: yield ([ first ] ++ rest)))
+            else
+              yield [ ] at;
+        in
+        andThen (name i) (scope: next: andThen (others next) (rest: yield ([ scope ] ++ rest)));
 
       arguments =
         item: i:
@@ -195,7 +214,7 @@ let
       };
       memberOf =
         value: i:
-        andThen (path i) (
+        andThen (optionPath i) (
           option: next: andThen (operands next) (args: yield (require "member" option args value))
         );
 
@@ -206,12 +225,14 @@ let
             value: next: if isWord "in" next then memberOf value (next + 1) else unexpected next "in"
           )
         else
-          andThen (path i) (
+          andThen (optionPath i) (
             names: next:
             if is "(" next then
               andThen (arguments expression next) (applied i names next)
             else if isWord "in" next then
-              andThen (pathValue i names next) (value: at: memberOf value (at + 1))
+              andThen (path i) (
+                names: next: andThen (pathValue i names next) (value: at: memberOf value (at + 1))
+              )
             else if length names == 1 then
               yield {
                 invoke = {
@@ -235,7 +256,7 @@ let
           nonempty (andThen (expression (next + 1)) (value: yield (require "set" names args value)))
         else if isWord "has" next then
           nonempty (andThen (expression (next + 1)) (value: yield (require "member" names args value)))
-        else if length names == 2 && elemAt names 1 == "unsafe" then
+        else if length names == 2 && isWord "unsafe" (open - 1) then
           nonempty (
             if is "fence" next then
               yield {
@@ -431,7 +452,7 @@ let
     };
 in
 {
-  inherit showLocation;
+  inherit showLocation showOption;
   inherit (lexer) isName;
   parseProgram = file: text: (parserFor file text).program;
   parseCall = text: (parserFor "call" text).call;

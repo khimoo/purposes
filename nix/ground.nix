@@ -22,7 +22,7 @@ let
     ok
     traverse
     ;
-  inherit (parser) showLocation;
+  inherit (parser) showLocation showOption;
 
   # A call is { name; args; }. Its identity also serves as an attribute name.
   encodeCall = call: [
@@ -354,7 +354,7 @@ let
       let
         inherit (clause.require) op option;
       in
-      bind (resolveKeys world scope (concatStringsSep "." option) clause.require.args) (
+      bind (resolveKeys world scope (showOption option) clause.require.args) (
         args:
         bind (resolve world scope clause.require.value) (
           value:

@@ -3,11 +3,12 @@ let
   algebra = import ./algebra.nix;
   galois = import ./galois.nix;
   ground = import ./ground.nix;
+  parser = import ./parser.nix;
   value = import ./value.nix;
   inherit (import ./result.nix) bind ok;
 
   keyFields = key: {
-    option = builtins.concatStringsSep "." (builtins.elemAt key 0);
+    option = parser.showOption (builtins.elemAt key 0);
     args = builtins.elemAt key 1;
   };
 

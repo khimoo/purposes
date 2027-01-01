@@ -18,6 +18,10 @@ let
       type = lib.types.bool;
       default = false;
     };
+    sysctl = lib.mkOption {
+      type = lib.types.attrsOf lib.types.int;
+      default = { };
+    };
   };
   assertions = list lib.types.attrs;
   # A system whose homes are submodules, like Home Manager's NixOS module.
@@ -401,10 +405,26 @@ assert builtins.all (clause: fails (program "${clause} ${fence "{ }"}")) [
   "home.unsafe(m, [u])"
   "account.unsafe(m)"
 ];
+# A quoted component is one attribute, and the assertions find it again.
+assert
+  let
+    plan = program ''nixos.test.sysctl."vm.swappiness"(m) = 180'';
+    change.test.sysctl."vm.swappiness" = lib.mkForce 60;
+    swapping = evaluate [ (plan.nixos "m") ];
+  in
+  swapping.test.sysctl == {
+    "vm.swappiness" = 180;
+  }
+  && passes swapping
+  && !(passes (evaluate [
+    (plan.nixos "m")
+    change
+  ]));
 # Values conflict at one key, or at the option that two keys share.
 assert builtins.all (clauses: fails (program clauses)) [
   ''nixos.test.fonts(m) = ["a"], nixos.test.fonts(m) = ["b"]''
   ''nixos.test.fonts(m) = ["a"], nixos.test.fonts(m) has "b"''
+  ''nixos.test.sysctl.a(m) = 1, nixos.test.sysctl."a"(m) = 2''
   ''account.extraGroups(m, u) has "a", nixos.users.users.alice.extraGroups(m) = ["b"]''
 ];
 # A block takes no package reference, and it must accept all of its values.
