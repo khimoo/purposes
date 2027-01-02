@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 USAGE = """\
 usage: purposes (PATH | [--props PATH]... [--source NAME FILE]...)
@@ -272,16 +273,12 @@ def evaluate(nix, program, request):
     return answer["value"]
 
 
-def definitions(nix, program, flake, host, path):
+def evaluate_flake(nix, *arguments):
     command = Path(nix).with_name("nix")
-    # JSON text has no control characters, so its quoted form is a Nix string once $ is escaped.
-    arguments = json.dumps(json.dumps({"host": host, "option": path}), ensure_ascii=False).replace("$", r"\$")
-    function = Path(program).with_name("definitions.nix").read_text(encoding="utf-8")
     result = subprocess.run(
         [
-            command if command.exists() else "nix", "eval", "--extra-experimental-features", "nix-command flakes",
-            "--no-write-lock-file", "--json", f"{flake}#nixosConfigurations",
-            "--apply", f"({function}) (builtins.fromJSON {arguments})",
+            command if command.exists() else "nix", *arguments,
+            "--extra-experimental-features", "nix-command flakes", "--no-write-lock-file", "--json",
         ],
         capture_output=True, check=False,
     )
@@ -290,26 +287,48 @@ def definitions(nix, program, flake, host, path):
     return json.loads(result.stdout)
 
 
-def attach_flake_definitions(answer, found):
-    def below_store(file):
-        return re.sub(r"^/nix/store/[^/]+/", "", file)
+def definitions(nix, program, flake, host, path):
+    # JSON text has no control characters, so its quoted form is a Nix string once $ is escaped.
+    arguments = json.dumps(json.dumps({"host": host, "option": path}), ensure_ascii=False).replace("$", r"\$")
+    function = Path(program).with_name("definitions.nix").read_text(encoding="utf-8")
+    return evaluate_flake(
+        nix, "eval", f"{flake}#nixosConfigurations", "--apply", f"({function}) (builtins.fromJSON {arguments})",
+    )
 
-    def among(files, place):
-        full = os.path.abspath(show_place(place))
-        return any(full.endswith("/" + below_store(file).lstrip("/")) for file in files)
+
+@dataclass
+class FlakeSource:
+    store_path: str
+    checkout: str
+
+
+def flake_source(nix, flake):
+    metadata = evaluate_flake(nix, "flake", "metadata", flake)
+    url = urlsplit(metadata["resolved"].get("url", ""))
+    local = metadata["resolved"].get("path") or (unquote(url.path) if url.scheme == "file" else "")
+    return FlakeSource(metadata["path"], local if os.path.isdir(local) else os.curdir)
+
+
+def attach_flake_definitions(answer, found, source):
+    def in_checkout(file):
+        return os.path.realpath(os.path.join(source.checkout, os.path.relpath(file, source.store_path)))
+
+    def location(place):
+        return os.path.realpath(show_place(place))
 
     candidates = answer["candidateUnsafe"]
-    rules = [node["location"] for setting in answer["settings"] for node in setting["declaredBy"]]
-    unsafe, external = [], set()
+    block_locations = {location(block) for block in candidates}
+    rule_locations = {location(node["location"]) for setting in answer["settings"] for node in setting["declaredBy"]}
+    defining_blocks, external = set(), set()
     for definition in found:
-        files = [definition["file"], *definition["importers"]]
-        blocks = [block for block in candidates if among(files, block)]
-        unsafe += blocks
-        if not blocks and not any(among(files[:1], rule) for rule in rules):
-            external.add(below_store(definition["file"]))
+        file = in_checkout(definition["file"])
+        blocks = block_locations & {file, *map(in_checkout, definition["importers"])}
+        defining_blocks |= blocks
+        if not blocks and file not in rule_locations:
+            external.add(re.sub(r"^/nix/store/[^/]+/", "", definition["file"]))
     return {
         **answer,
-        "unsafe": [block for block in candidates if block in unsafe],
+        "unsafe": [block for block in candidates if location(block) in defining_blocks],
         "external": sorted(external),
     }
 
@@ -428,7 +447,7 @@ def main(nix, program, *arguments):
     answer = evaluate(nix, program, {"sources": sources, "arguments": parsed.steps, **parsed.question})
     if parsed.flake is not None:
         found = definitions(nix, program, parsed.flake, answer["host"], answer["path"])
-        answer = attach_flake_definitions(answer, found)
+        answer = attach_flake_definitions(answer, found, flake_source(nix, parsed.flake))
     if parsed.question and not parsed.json:
         return "\n".join((show_remove if "remove" in parsed.question else show_why)(answer))
     for internal in ("candidateUnsafe", "path"):

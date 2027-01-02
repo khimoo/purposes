@@ -678,7 +678,7 @@ FLAKE = {
 {
   outputs = _: let
     lib = import ./lib;
-    plan = (import ./purposes { inherit lib; }).compile { from = [ ./props ]; };
+    plan = (import ./purposes { inherit lib; }).compile { from = [ ./props ./rules.dsl ]; };
   in {
     nixosConfigurations.box = lib.evalModules {
       specialArgs = { pkgs = { }; outside = ./outside.nix; };
@@ -720,6 +720,14 @@ in
 }
 """,
     "outside.nix": """{ group.list = [ "outside" ]; }\n""",
+    "rules.dsl": """\
+select { rooted(box) }
+
+rooted(m) <= { nixos.unsafe(m) ```nix
+  { sysctl.rooted = 3; }
+  ```
+}
+""",
     "props/rules.dsl": """\
 all(m) <= { stated(m), direct(m), nested(m), outside(m), person(m, alice), person(m, bob), nixos.list(m) has all }
 stated(m) <= { nixos.list(m) has stated, nixos.settings.declared(m) = 1 }
@@ -812,6 +820,21 @@ outside purposes DSL:
   host.nix
 """
         assert text("why", "box", "empty", "props", "--flake", ".", **here) == "box: empty\n  nothing defines this option\n"
+
+        above, below = ("rules.dsl", 3, 32), ("props/rules.dsl", 3, 32)
+        blocks = places(output("--props", ".", **here)["forward"]["unsafe"])
+        assert above in blocks and below in blocks
+        archive = shutil.make_archive(f"{temp}/archive", "gztar", temp, "flake")
+        for option, place in (("sysctl.rooted", above), ('sysctl."a.b"', below)):
+            for flake in (".", f"file://{archive}"):
+                answer = output("why", "box", option, "--props", ".", "--flake", flake, "--json", **here)
+                assert (places(answer["unsafe"]), answer["external"]) == ([place], []), (option, flake)
+        answer = output(
+            "why", "box", "sysctl.rooted", "--props", ".", "--props", "../rules.dsl", "--flake", ".", "--json",
+            cwd=root / "props", env=env,
+        )
+        assert (places(answer["unsafe"]), answer["external"]) == ([("../rules.dsl", 3, 32)], [])
+
         failure(["why", "box", "missing", "props", "--flake", "."], "box has no option missing", **here)
         failure(["why", "other", "list", "props", "--flake", "."], "no nixosConfigurations.other", **here)
         assert not (root / "flake.lock").exists()
