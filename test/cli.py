@@ -24,6 +24,12 @@ def output(*args, cwd=HERE):
     return json.loads(result.stdout)
 
 
+def text(*args, cwd=HERE):
+    result = run(*args, cwd=cwd)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
 def failure(args, message, cwd=HERE):
     result = run(*args, cwd=cwd)
     assert result.returncode != 0 and not result.stdout, (args, result)
@@ -65,7 +71,9 @@ def by_name(report):
 def main():
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "test.dsl"
-        for check in (queries, values, world, unsafe_blocks, invalid_programs, arguments):
+        for check in (
+            queries, values, world, unsafe_blocks, invalid_programs, arguments, reasons, removals, question_arguments,
+        ):
             check(source)
     projects()
 
@@ -357,6 +365,233 @@ def arguments(source):
     ):
         failure([source, "--have", evidence], "--have")
     for bad in ([], [source, "a(box)"], ["--props", source, "a(box)"], [source, "--unknown"]):
+        failure(bad, "usage:")
+
+
+PURPOSES = """\
+desk(m, u) <= { shell(m, u), web(server(web)), nixos.p."q.r"(m) = 1 }
+laptop(m, u) <= {
+  shell(m, u)
+  fonts(m, u)
+}
+shell(m, u) <= {
+  home.git.enable(m, u) = true
+  account.extraGroups(m, u) has "wheel"
+}
+fonts(m, u) <= { shell(m, u), nixos.fonts(m) = [mono, sans], nixos.unsafe(m) ```nix
+  { }
+  ```
+}
+mono(m) <= { mono in nixos.fonts(m), custom.option(m) = 1, custom.unsafe(m) ```nix
+  { }
+  ```
+}
+web(m) <= { nixos.web.enable(m) = true }
+idle(m) <= { nixos.web.enable(m) = true }
+server(web) = oci
+select { desk(box, alice), laptop(box, alice), mono(box), shell(box, alice), web(oci), laptop(pad, bob) }
+"""
+
+
+def node(source, line, *args):
+    return {"call": call(*args), "location": {"file": str(source), "line": line, "column": 1}}
+
+
+def reason(*chain):
+    return {"root": chain[0], "chain": list(chain)}
+
+
+def reasons(source):
+    """`why` names the calls that state something and the selected calls that need it."""
+    source.write_text(PURPOSES, encoding="utf-8")
+    desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
+    mono, fonts, web = call("mono", "box"), call("fonts", "box", "alice"), call("web", "oci")
+
+    # A setting on another machine still leads back to the call that needs it.
+    enabled = setting("set", "nixos.web.enable", ["oci"], True)
+    from_web = {
+        "declaredBy": [node(source, 18, "web", "oci")],
+        "requiredBy": [reason(desk, web), reason(web)],
+    }
+    answer = output("why", "oci", "web.enable", source, "--json")
+    assert answer == {
+        "kind": "option", "host": "oci", "option": "web.enable", "settings": [{**enabled, **from_web}],
+    }
+    for same in (
+        ("--json", source, "why", "oci", "web.enable"),
+        ("why", "--props", source, "oci", "--json", "web.enable"),
+        ("--source", source, source, "why", "oci", "web.enable", "--json"),
+    ):
+        assert output(*same) == answer, same
+    assert text("why", "oci", "web.enable", source) == f"""\
+oci: web.enable
+
+nixos.web.enable(oci) = true
+  declared by web(oci) at {source}:18:1
+  required by:
+    desk(box, alice) -> web(oci)
+    web(oci)
+"""
+
+    # Every scope leads to the option path of the machine, and a prefix finds what lies below it.
+    def found(*args):
+        return [(s["option"], s["args"], s["value"]) for s in output("why", *args, source, "--json")["settings"]]
+
+    git = ("home.git.enable", ["box", "alice"], True)
+    assert found("box", "git.enable", "--user", "alice") == [git]
+    assert found("box", "home-manager.users.alice") == [git]
+    assert found("box", "git.enable", "--user", "bob") == found("box", "git.enable") == []
+    assert found("box", "users.users.alice.extraGroups") == [("account.extraGroups", ["box", "alice"], "wheel")]
+    assert found("box", 'p."q.r"') == found("box", '"p"') == [('nixos.p."q.r"', ["box"], 1)]
+    assert found("box", "p.q.r") == found("box", "option") == []
+    # An option that lies inside a declared value belongs to that setting.
+    assert found("oci", "web.enable.inner") == [("nixos.web.enable", ["oci"], True)]
+    assert text("why", "box", "p.q.r", source) == """\
+box: p.q.r
+  no rule declares this option
+  Unsafe blocks on box may define it.
+"""
+    assert "Unsafe" not in text("why", "oci", "p.q.r", source)
+
+    # Of two ways to shell, the shorter one counts.
+    wheel = output("why", 'account.extraGroups(box, alice) has "wheel"', source, "--json")
+    assert wheel == {
+        "kind": "requirement",
+        "requirement": setting("member", "account.extraGroups", ["box", "alice"], "wheel"),
+        "active": True,
+        "declaredBy": [node(source, 6, "shell", "box", "alice")],
+        "requiredBy": [reason(desk, shell), reason(laptop, shell), reason(shell)],
+    }
+    assert output(source, "why", "wheel in account.extraGroups(box, alice)", "--json") == wheel
+    # An exact list answers for its members.
+    member = output("why", "nixos.fonts(box) has mono", "--props", source, "--json")
+    assert member["declaredBy"] == [node(source, 10, "fonts", "box", "alice"), node(source, 14, "mono", "box")]
+    assert member["requiredBy"] == [reason(laptop, fonts), reason(mono)]
+    assert text("why", "nixos.fonts(box) has serif", source) == (
+        'nixos.fonts(box) has "serif"\n  not required by the selection\n'
+    )
+
+    assert output("why", "web(oci)", source, "--json") == {
+        "kind": "call", **node(source, 18, "web", "oci"),
+        "reached": True, "covered": True, "requiredBy": from_web["requiredBy"],
+    }
+    # A call outside the selection needs a rule, and the selection can cover it all the same.
+    for target, covered, line in (
+        ("idle(oci)", True, "  no selected call reaches it, but the selection covers its requirements"),
+        ("idle(box)", False, "  no selected call reaches it, and the selection does not cover its requirements"),
+    ):
+        answer = output("why", target, source, "--json")
+        assert (answer["reached"], answer["covered"], answer["requiredBy"]) == (False, covered, [])
+        assert text("why", target, source) == f"{target} at {source}:19:1\n{line}\n"
+    failure(["why", "missing(box)", source], "undefined call missing")
+    failure(["why", "idle(box) and", source], "why: expected '<host> <option>', a call, or a requirement")
+    failure(["why", "box", "p..q", source], "why: option:1:3: unexpected")
+
+
+def removals(source):
+    """`remove` separates what only the removed call needs from what others keep."""
+    source.write_text(PURPOSES, encoding="utf-8")
+    desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
+    mono, web = call("mono", "box"), call("web", "oci")
+    nothing = {"calls": [], "settings": [], "unsafe": []}
+
+    # The exact list leaves, and the member that mono(box) asks for stays.
+    answer = output("remove", "laptop(box, alice)", source, "--json")
+    assert answer == {
+        "target": laptop,
+        "removed": {
+            "calls": [node(source, 10, "fonts", "box", "alice"), node(source, 2, "laptop", "box", "alice")],
+            "settings": [setting("set", "nixos.fonts", ["box"], ["mono", "sans"])],
+            "unsafe": [block(source, 10, 78, "  { }\n")],
+        },
+        "kept": {
+            "calls": [{**node(source, 6, "shell", "box", "alice"), "by": [desk, shell]}],
+            "settings": [{**setting("member", "nixos.fonts", ["box"], "mono"), "by": [mono]}],
+            "unsafe": [],
+        },
+    }
+    assert output("--props", source, "--json", "remove", "laptop(box,alice)") == answer
+    assert text(source, "remove", "laptop(box, alice)") == f"""\
+remove laptop(box, alice)
+
+removed calls:
+  fonts(box, alice) at {source}:10:1
+  laptop(box, alice) at {source}:2:1
+
+removed settings:
+  nixos.fonts(box) = ["mono", "sans"]
+
+removed unsafe blocks:
+  nixos.unsafe(box) at {source}:10:78
+
+kept calls:
+  shell(box, alice) at {source}:6:1
+    <- desk(box, alice)
+    <- shell(box, alice)
+
+kept settings:
+  nixos.fonts(box) has "mono"
+    <- mono(box)
+"""
+
+    # The calls that stay can belong to another machine.
+    assert output("remove", "desk(box, alice)", source, "--json") == {
+        "target": desk,
+        "removed": {
+            "calls": [node(source, 1, "desk", "box", "alice")],
+            "settings": [setting("set", 'nixos.p."q.r"', ["box"], 1)],
+            "unsafe": [],
+        },
+        "kept": {
+            **nothing,
+            "calls": [
+                {**node(source, 6, "shell", "box", "alice"), "by": [laptop, shell]},
+                {**node(source, 18, "web", "oci"), "by": [web]},
+            ],
+        },
+    }
+    # The selection also reaches this call without naming it.
+    assert output("remove", "web(oci)", source, "--json") == {
+        "target": web, "removed": nothing, "kept": {**nothing, "calls": [{**node(source, 18, "web", "oci"), "by": [desk]}]},
+    }
+    assert text("remove", "web(oci)", source) == f"""\
+remove web(oci)
+
+nothing removed
+
+kept calls:
+  web(oci) at {source}:18:1
+    <- desk(box, alice)
+"""
+    # Scopes that only the backend refuses take part like any other.
+    gone = output("remove", "mono(box)", source, "--json")
+    assert gone["removed"]["settings"] == [setting("set", "custom.option", ["box"], 1)]
+    assert [entry["scope"] for entry in gone["removed"]["unsafe"]] == ["custom"]
+    assert gone["kept"]["settings"] == [
+        {**setting("member", "nixos.fonts", ["box"], "mono"), "by": [laptop]},
+    ]
+
+    failure(["remove", "fonts(box, alice)", source], 'remove: fonts("box", "alice") is not selected')
+    failure(["remove", "nixos.p(box) = 1", source], "remove: call:1:")
+
+
+def question_arguments(source):
+    source.write_text("a(m) <= { nixos.x(m) = port(m) }\nselect { a(box) }\n", encoding="utf-8")
+    facts = ["--facts", '{"port":{"box":1}}']
+    assert output(*facts, "why", "box", "x", source, "--json")["settings"][0]["value"] == 1
+    assert output("remove", "a(box)", *facts, source, "--json")["removed"]["settings"][0]["value"] == 1
+    failure(["why", "box", "x", source, "--facts", "[]"], "--facts: ")
+    failure(["why", "box", "x"], "--props PATH")
+    for bad in (
+        ["why"], ["remove"], ["why", "a(box)"], ["remove", "a(box)"], [source, "why"], [source, "remove"],
+        ["why", "box", "x", "y", source], ["remove", "a(box)", "a(box)", source],
+        ["--props", source, "why"], ["--props", source, "why", "box", "x", "y"],
+        ["--props", source, "remove", "a(box)", source], ["--props", source, source, "why", "a(box)"],
+        ["why", "a(box)", source, "--candidate", "a(box)"], ["remove", "a(box)", source, "--have", "x(box) = 1"],
+        ["why", "a(box)", source, "--user", "alice"], ["remove", "a(box)", source, "--user", "alice"],
+        ["why", "box", "x", source, "--user", "alice", "--user", "bob"], ["why", "box", "x", source, "--unknown"],
+        [source, "--json"], [source, "--user", "alice"],
+    ):
         failure(bad, "usage:")
 
 
