@@ -31,27 +31,40 @@ let
     settings:
     { config, pkgs, ... }:
     let
-      option = s: lib.setAttrByPath s.path (resolve pkgs s.value);
+      # The module system names the rule in its own errors and in `files`.
+      define =
+        s:
+        lib.setDefaultModuleLocation (showLocation (builtins.head s.origins).location) {
+          config = lib.setAttrByPath s.path (resolve pkgs s.value);
+        };
       check =
         s:
         let
           actual = lib.attrByPath s.path null config;
           expected = resolve pkgs s.value;
+          has = member: builtins.isList actual && builtins.elem member actual;
+          # Many rules can share a list, and the message names only those whose
+          # member is missing.
+          broken =
+            if s.op == "member" then builtins.filter (o: !has (resolve pkgs o.value)) s.origins else s.origins;
         in
         {
-          assertion =
-            if s.op == "member" then
-              builtins.isList actual && builtins.all (member: builtins.elem member actual) expected
-            else
-              actual == expected;
-          message = "purposes: ${lib.showOption s.path} failed ${s.op}";
+          assertion = if s.op == "member" then builtins.all has expected else actual == expected;
+          message = "purposes: ${lib.showOption s.path} failed ${s.op} (from ${showOrigins broken})";
         };
     in
     {
-      config = lib.mkMerge (map option settings ++ [ { assertions = map check settings; } ]);
+      imports = map define settings;
+      config.assertions = map check settings;
     };
 
   showLocation = l: "${l.file}:${toString l.line}:${toString l.column}";
+  # Several calls of one rule are one place in the source.
+  showOrigins =
+    origins:
+    lib.concatStringsSep ", " (
+      lib.unique (map (o: "${o.call.name} at ${showLocation o.location}") origins)
+    );
 
   unsafeModule =
     load: block:
@@ -77,7 +90,10 @@ let
     if block.path == [ ] then
       wrapper
     else
-      { config = lib.setAttrByPath block.path ({ ... }: wrapper); };
+      {
+        _file = showLocation block;
+        config = lib.setAttrByPath block.path ({ ... }: wrapper);
+      };
 
   placeSetting =
     s:
@@ -103,8 +119,8 @@ in
 {
   inherit portable;
 
-  # `forward` is a requirement, `nodes` explain where its settings come from,
-  # and `load` evaluates the code of a block.
+  # `forward` is a requirement, `nodes` are the calls whose direct requirements
+  # it joins, and `load` evaluates the code of a block.
   plan =
     {
       forward,
@@ -133,34 +149,40 @@ in
       describe =
         machine: conflict:
         let
-          states =
-            s:
-            let
-              place = placeSetting s;
-            in
-            place.machine == machine && place.key == conflict.key;
-          origins = builtins.filter (n: builtins.any states (algebra.settings n.direct)) nodes;
           show = lib.concatMapStringsSep ", " value.show;
         in
         "purposes: conflicting requirements for ${machine}.${lib.showOption conflict.key}: exactly ${show conflict.values}"
         + lib.optionalString (conflict.missing != [ ]) " without ${show conflict.missing}"
-        + " from ${
-           lib.concatMapStringsSep ", " (n: "${n.call.name} at ${showLocation n.location}") origins
-         }";
+        + " from ${showOrigins stated.${machine}.${value.id conflict.key}}";
+
+      # What each call states itself, by machine and then by option path.
+      stated = lib.mapAttrs (_: lib.groupBy (s: value.id s.key)) (
+        byMachine (
+          lib.concatMap (
+            node: map (s: placeSetting s // { inherit (node) call location; }) (algebra.settings node.direct)
+          ) nodes
+        )
+      );
 
       # One definition per option. The module system concatenates lists, so a
       # second definition of an exact list would change it.
       definitions =
-        requirement:
-        lib.mapAttrsToList (_: settings: {
-          inherit (builtins.head settings) op;
-          path = (builtins.head settings).key;
-          value =
-            if (builtins.head settings).op == "set" then
-              (builtins.head settings).value
-            else
-              map (s: s.value) settings;
-        }) (lib.groupBy (s: value.id s.key) (algebra.settings requirement));
+        machine:
+        lib.mapAttrsToList (
+          id: settings:
+          let
+            inherit (builtins.head settings) op key;
+          in
+          {
+            inherit op;
+            path = key;
+            value = if op == "set" then (builtins.head settings).value else map (s: s.value) settings;
+            # Beside an exact list, a rule can state a member that the list entails.
+            origins = map (s: { inherit (s) call location value; }) (
+              builtins.filter (s: s.op == op) stated.${machine}.${id}
+            );
+          }
+        ) (lib.groupBy (s: value.id s.key) (algebra.settings (concrete.${machine} or algebra.empty)));
 
       project =
         machine: root:
@@ -172,7 +194,7 @@ in
               lib.take size entry.path == root
             ) "purposes: ${machine} has requirements outside ${lib.showOption root}";
             entry // { path = lib.drop size entry.path; };
-          options = map relative (definitions (concrete.${machine} or algebra.empty));
+          options = map relative (definitions machine);
           modules = map relative (blocks.${machine} or [ ]);
         in
         builtins.deepSeq [ options modules ] {
