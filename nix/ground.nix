@@ -458,5 +458,6 @@ in
     factDeclarations
     instantiate
     load
+    showCall
     ;
 }

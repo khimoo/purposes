@@ -117,20 +117,20 @@ let
           else
             yield [ first ] next
         );
-      # Every segment after the scope may be a string, because Nix attribute
-      # names can hold characters that DSL names cannot.
-      optionPath =
-        i:
-        let
-          segment = at: if is "string" at then yield (token at).value (at + 1) else name at;
-          others =
-            at:
-            if is "." at then
-              andThen (segment (at + 1)) (first: next: andThen (others next) (rest: yield ([ first ] ++ rest)))
-            else
-              yield [ ] at;
-        in
-        andThen (name i) (scope: next: andThen (others next) (rest: yield ([ scope ] ++ rest)));
+      # Segments may be strings, because Nix attribute names can hold characters
+      # that DSL names cannot.
+      segment = i: if is "string" i then yield (token i).value (i + 1) else name i;
+      segments =
+        first: i:
+        andThen (first i) (
+          item: next:
+          if is "." next then
+            andThen (segments segment (next + 1)) (others: yield ([ item ] ++ others))
+          else
+            yield [ item ] next
+        );
+      # The first segment names the scope, which takes no quotes.
+      optionPath = segments name;
 
       arguments =
         item: i:
@@ -437,6 +437,8 @@ let
           )
         )
       );
+      # A path in a NixOS configuration, which has no scope.
+      option = report (complete (segments segment 0));
       requirement = report (
         andThen (complete (clause 0)) (
           c: end:
@@ -456,5 +458,6 @@ in
   inherit (lexer) isName;
   parseProgram = file: text: (parserFor file text).program;
   parseCall = text: (parserFor "call" text).call;
+  parseOption = text: (parserFor "option" text).option;
   parseRequirement = text: (parserFor "requirement" text).requirement;
 }

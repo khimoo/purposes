@@ -176,6 +176,22 @@ lattice
 
   unsafeBlocks = requirement: value.sortOn blockOrder (attrValues (open requirement).blocks);
 
+  # The parts that a requirement joins and that do not split further: E, M ∪ L(E)
+  # and U, each entry as a requirement of its own. Such a part lies below a join
+  # iff it lies below one of the joined requirements.
+  atoms =
+    requirement:
+    let
+      r = open requirement;
+      entries =
+        state: values: rows:
+        builtins.concatMap (row: map (state row.key) (attrValues (values row))) (attrValues rows);
+    in
+    entries assign (row: row.values) r.exact
+    ++ entries member listed r.exact
+    ++ entries member (row: row.values) r.members
+    ++ map (id: seal { blocks.${id} = r.blocks.${id}; }) (attrNames r.blocks);
+
   # In normal form, a key with an exact value conflicts iff it has a second
   # exact value or any member left.
   conflicts =
