@@ -4,7 +4,9 @@ Which settings can you remove when a machine stops serving a purpose?
 With Purposes, you select what each machine and user needs and write down
 sufficient conditions for each choice. The compiler follows those rules and
 produces NixOS and Home Manager modules. When you remove a purpose, it computes
-the requirements again from the remaining choices.
+the requirements again from the remaining choices. You can ask before you edit
+anything. `purposes why` names the choices behind a setting, and
+`purposes remove` lists what one choice would take with it.
 
 ## Try it with your NixOS configuration
 
@@ -88,9 +90,27 @@ the rule to find what to request.
 | Development only | Git, Neovim |
 
 To turn the workstation into a review machine, remove `development(desktop)`
-from the selection. Git stays because review still needs it. You never have to
-maintain a separate condition like `development || review` beside Git.
-The plan stops requesting Neovim. Another module may still install it.
+from the selection. Ask first what that changes.
+[purposes.dsl](examples/purposes.dsl) holds these rules.
+
+```console
+$ purposes remove 'development(desktop)' examples/purposes.dsl
+remove development(desktop)
+
+removed calls:
+  development(desktop) at examples/purposes.dsl:5:1
+
+removed settings:
+  nixos.environment.systemPackages(desktop) has pkgs.neovim
+
+kept calls:
+  version_control(desktop) at examples/purposes.dsl:13:1
+    <- review(desktop)
+```
+
+Git stays because review still needs it. You never have to maintain a separate
+condition like `development || review` beside Git. The plan stops requesting
+Neovim. Another module may still install it.
 
 ## Write the DSL
 
@@ -288,7 +308,7 @@ every module of the plan.
 complete example with two users on one machine.
 
 **`purposes.lib.analyze`** takes the same arguments and returns the
-[report](#use-the-command-line) of the command line as an attribute set. Its
+[report](#read-the-full-report) of the command line as an attribute set. Its
 optional lists `candidates` and `have` hold strings in the syntax of
 `--candidate` and `--have`.
 
@@ -336,8 +356,67 @@ Galois connection.
 
 ## Use the command line
 
-The CLI compiles DSL files and writes a JSON report. It never evaluates the code
-of `unsafe` blocks.
+The CLI compiles DSL files without NixOS. Only `why --flake` evaluates a
+configuration, and with it the code of `unsafe` blocks.
+
+| Command | Answer |
+| --- | --- |
+| `purposes why HOST OPTION SOURCES` | The rules that set an option, and the selected calls that need them |
+| `purposes why CALL SOURCES` | The selected calls that reach a call, and whether the selection covers it |
+| `purposes why REQUIREMENT SOURCES` | The same as for an option, for one value or list member |
+| `purposes remove CALL SOURCES` | What the selection loses without one of its calls, and what the others keep |
+| `purposes SOURCES` | The [full report](#read-the-full-report) as JSON |
+
+`SOURCES` is the path of one DSL file or directory. To read several, repeat
+`--props PATH` instead. `why` and `remove` write text, or JSON with `--json`.
+
+### Ask why a setting holds
+
+Name a machine and an option path, as in your NixOS configuration.
+
+```console
+$ purposes why desktop services.openssh.ports examples/purposes.dsl
+desktop: services.openssh.ports
+
+nixos.services.openssh.ports(desktop) has 22
+  declared by ssh_server(desktop, 22) at examples/purposes.dsl:16:1
+  required by:
+    backup(laptop) -> ssh_server(desktop, 22)
+```
+
+SSH listens on this port of the desktop because the laptop backs up to it. Each
+line below `required by` starts at a selected call and follows the shortest way
+to a rule that states the setting. A path such as `services.openssh` finds every
+setting below it. For an option in a home, add `--user alice`.
+
+An `unsafe` block hides from the DSL what it sets. To look inside, pass the flake
+that holds the configuration.
+
+```sh
+purposes why desktop services.openssh.settings props --flake .
+```
+
+This evaluates the option in `nixosConfigurations.desktop`. The answer then also
+lists the unsafe blocks that define the option, with the calls behind them, and
+under `outside purposes DSL` the files of all other modules that define it. A
+file that a block imports counts as that block. If no module sets the option, you
+see the file with its default. The machine needs the same name in the DSL and in
+the flake, and the flake needs NixOS 25.11 or later.
+
+### See what a removal changes
+
+`purposes remove CALL` compares the selection with and without one of its calls.
+The [example above](#two-reasons-to-install-git) shows its output. The command
+changes no file. To remove the call, edit your `select` block.
+
+- **Removed** calls, settings and unsafe blocks are those that no other selected call needs, on any machine.
+- **Kept** entries are those that the removed calls also needed. An arrow names each selected call that keeps an entry.
+
+If one rule assigns a whole list and another requires a member of it, the list
+can leave while the member stays. If another selected call reaches the one you
+name, nothing leaves.
+
+### Read the full report
 
 ```sh
 nix run github:khimoo/purposes -- props
@@ -347,10 +426,12 @@ nix run github:khimoo/purposes -- props
 | --- | --- |
 | `PATH` | Read one DSL file or a directory |
 | `--props PATH` | The same, repeatable, instead of `PATH` |
-| `--source NAME FILE` | Read `FILE` and call it `NAME` in the report. Repeatable |
+| `--source NAME FILE` | Read `FILE` and call it `NAME` in the output. Repeatable |
 | `--facts JSON` | Add facts, nested as in the Nix `facts` argument |
 | `--candidate CALL` | Include a call in the analysis without selecting it. Repeatable |
 | `--have REQUIREMENT` | Suppose that this requirement holds. Repeatable |
+
+`why` and `remove` take all of these except `--candidate` and `--have`.
 
 ```sh
 purposes --props props --props extra.dsl \
@@ -386,17 +467,37 @@ call that needs one is never `satisfied`.
 | Stage | What happens | Platform |
 | --- | --- | --- |
 | Compile | The compiler checks the rules, looks up facts, expands the selection and reports requirements | The machine that evaluates |
-| Evaluate | The backend assigns requirements to targets and rejects conflicts. The module system merges all modules, resolves `pkgs.*` and checks assertions | Evaluated for the target |
+| Evaluate | The backend assigns requirements to targets and rejects conflicts. The module system merges all modules, resolves `pkgs.*` and checks assertions, which name the rules | Evaluated for the target |
 | Build and activate | Nix builds the system, then you activate it | The target |
 
 An x86-64 desktop can thus compile the plan for an ARM server. Only
 `nixosSystem` needs the server's system. Create the plan in the outputs scope. Facts computed from the `config` of a system that the
 plan configures make evaluation circular.
 
-The backend derives assertions from the requirements and checks them against the
-merged option values. If another module forces the package list to exclude Git,
-the membership assertion fails. You need no test that repeats each host's
-expected packages.
+The requirements of a selection are a contract with the module system. The
+backend derives assertions from them and checks the merged option values.
+Suppose that another module forces the package list to exclude Git. The
+assertion fails and names the rule that asked for Git.
+
+```text
+purposes: environment.systemPackages failed member (from version_control at /nix/store/...-source/props/rules.dsl:9:1)
+```
+
+You need no test that repeats each host's expected packages.
+
+The contract is **monotone**. Selecting another call can add requirements, and
+it never withdraws or changes one. The DSL therefore has no exclusion, no
+override and no condition on other purposes. In return, each requirement has
+selected calls that need it on their own. `why` can list all of them, `remove`
+can tell what leaves with one of them, and both hold for every machine of the
+program. A failed assertion can blame its rules for the same reason, because no
+other rule could have lifted their demand.
+
+Logic that depends on other options belongs in a NixOS or Home Manager module.
+An `unsafe` block holds one, with `lib.mkIf`, `lib.mkDefault` and `lib.mkForce`.
+The DSL knows which calls need the block, and `why --flake` finds out whether
+the block defines an option. The [specification](spec/semantics.md#what-the-dsl-excludes)
+shows what an override would break.
 
 These points remain yours.
 
@@ -417,9 +518,9 @@ nix flake check
 
 | Check | What it covers |
 | --- | --- |
-| `laws` | The laws of the join and the Galois connection, and the diagnostics |
+| `laws` | The laws of the join and the Galois connection, the answers of `why` and `remove`, and the diagnostics |
 | `conformance` | The [shared cases](spec/cases.json) |
-| `cli` | The command line |
+| `cli` | The command line, with `--flake` on a small configuration |
 | `backend` | The modules for machines and homes |
 | `no-ifd` | `laws` and `backend` evaluate with IFD disabled |
 
