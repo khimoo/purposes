@@ -91,10 +91,17 @@ let
         config = lib.setAttrByPath block.path ({ ... }: wrapper);
       };
 
+  knownPlace =
+    projection:
+    let
+      place = orThrow projection;
+    in
+    if place ? unknownScope then throw "purposes: unknown scope ${place.unknownScope}" else place;
+
   placeSetting =
     s:
     let
-      place = orThrow (projectSetting s);
+      place = knownPlace (projectSetting s);
     in
     {
       inherit (s) op value;
@@ -105,7 +112,7 @@ let
   placeBlock =
     block:
     let
-      place = orThrow (projectBlock block);
+      place = knownPlace (projectBlock block);
     in
     assert lib.assertMsg (portable place.args)
       "purposes: cannot pass package references to unsafe at ${showLocation block}";

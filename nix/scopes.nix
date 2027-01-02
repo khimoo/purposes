@@ -37,7 +37,7 @@ let
       named = i: builtins.isString (elemAt args i) && elemAt args i != "";
     in
     if !scopes ? ${name} then
-      fail "unknown scope ${name}"
+      ok { unknownScope = name; }
     else if length args < scope.arity || !builtins.all named (genList (i: i) scope.arity) then
       fail "${name} expects ${toString scope.arity} nonempty string arguments"
     else

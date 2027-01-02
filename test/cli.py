@@ -483,6 +483,16 @@ box: p.q.r
     failure(["why", "idle(box) and", source], "why: expected '<host> <option>', a call, or a requirement")
     failure(["why", "box", "p..q", source], "why: option:1:3: unexpected")
 
+    for clause, message in (
+        ("nixos.web.enable(m, extra) = true", "invalid option or argument count for nixos.web.enable"),
+        ("nixos(m) = true", "invalid option or argument count for nixos"),
+        ("home.web.enable(m) = true", "home expects 2 nonempty string arguments"),
+        ("home.unsafe(m) ```nix\n{ }\n```", "home expects 2 nonempty string arguments"),
+    ):
+        source.write_text(f"a(m) <= {{ {clause} }}\nselect {{ a(box) }}\n", encoding="utf-8")
+        failure(["why", "box", "web.enable", source], f"why: {message}")
+        assert output(source)["roots"] == [call("a", "box")]
+
 
 def removals(source):
     source.write_text(PURPOSES, encoding="utf-8")

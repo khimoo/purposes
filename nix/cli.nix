@@ -48,7 +48,7 @@ let
         queryPlan {
           from =
             result:
-            ok (
+            prefix "why" (
               (explain result).whyOption {
                 inherit (input.why) host;
                 option = (if input.why ? user then homeRoot input.why.user else [ ]) ++ path;
@@ -66,7 +66,7 @@ let
       else if call ? value then
         queryPlan {
           candidates = [ call.value ];
-          from = result: ok ((explain result).whyCall call.value);
+          from = result: prefix "why" ((explain result).whyCall call.value);
         }
       else
         fail "why: expected '<host> <option>', a call, or a requirement"

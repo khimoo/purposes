@@ -10,6 +10,7 @@ let
     bind
     fail
     ok
+    traverse
     ;
 
   keyFields = key: {
@@ -219,20 +220,27 @@ let
               );
             in
             builtins.all (i: elemAt path i == elemAt option i) shared;
-          mayDefine = place: place ? value && place.value.machine == host && overlaps place.value.path;
+          mayDefine = place: !(place ? unknownScope) && place.machine == host && overlaps place.path;
+          selectPlaced =
+            project: entries:
+            bind (traverse (entry: bind (project entry) (place: ok { inherit entry place; })) entries) (
+              placed: ok (map (p: p.entry) (filter (p: mayDefine p.place) placed))
+            );
         in
-        {
-          kind = "option";
-          inherit host;
-          option = parser.showOption option;
-          path = option;
-          settings = map (s: showSetting s // reason (algebra.setting s)) (
-            filter (s: mayDefine (scopes.projectSetting s)) (algebra.settings forward)
-          );
-          candidateUnsafe = map (b: b // reason (algebra.embed b)) (
-            filter (b: mayDefine (scopes.projectBlock b)) (algebra.unsafeBlocks forward)
-          );
-        };
+        bind (selectPlaced scopes.projectSetting (algebra.settings forward)) (
+          settings:
+          bind (selectPlaced scopes.projectBlock (algebra.unsafeBlocks forward)) (
+            blocks:
+            ok {
+              kind = "option";
+              inherit host;
+              option = parser.showOption option;
+              path = option;
+              settings = map (s: showSetting s // reason (algebra.setting s)) settings;
+              candidateUnsafe = map (b: b // reason (algebra.embed b)) blocks;
+            }
+          )
+        );
 
       whyRequirement =
         clause:
@@ -252,13 +260,16 @@ let
           id = ground.callId call;
           reasons = requiredBy (root: root.reaches ? ${id}) { ${id} = null; };
         in
-        {
-          kind = "call";
-          inherit (graph.${id}) call location;
-          reached = reasons != [ ];
-          covered = builtins.elem id (connection.closure (map (root: root.id) roots));
-          requiredBy = reasons;
-        };
+        if !graph ? ${id} then
+          fail "${ground.showCall call} is not in the grounded graph"
+        else
+          ok {
+            kind = "call";
+            inherit (graph.${id}) call location;
+            reached = reasons != [ ];
+            covered = builtins.elem id (connection.closure (map (root: root.id) roots));
+            requiredBy = reasons;
+          };
     };
 in
 {

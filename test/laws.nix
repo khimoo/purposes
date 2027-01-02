@@ -474,6 +474,7 @@ let
     assert forAll [ "shared(box)" "unselected(box)" "missing(box)" ] (
       text: (explanation.remove (call text)) ? error
     );
+    assert (explanation.whyCall (call "missing(box)")) ? error;
     assert forAll (algebra.settings forward) (
       s:
       explains (algebra.setting s) (
@@ -487,10 +488,12 @@ let
     assert
       let
         blocks =
-          (explanation.whyOption {
-            host = "box";
-            option = [ "any" ];
-          }).candidateUnsafe;
+          (right (
+            explanation.whyOption {
+              host = "box";
+              option = [ "any" ];
+            }
+          )).candidateUnsafe;
       in
       equal "the blocks of a host" 2 (builtins.length blocks) && forAll blocks (b: explains (atom b) b);
     assert equal "the shortest chains" [
