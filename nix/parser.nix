@@ -117,8 +117,6 @@ let
           else
             yield [ first ] next
         );
-      # Segments may be strings, because Nix attribute names can hold characters
-      # that DSL names cannot.
       segment = i: if is "string" i then yield (token i).value (i + 1) else name i;
       segments =
         first: i:
@@ -129,8 +127,10 @@ let
           else
             yield [ item ] next
         );
-      # The first segment names the scope, which takes no quotes.
-      optionPath = segments name;
+      # Every segment after the scope may be a string, because Nix attribute
+      # names can hold characters that DSL names cannot.
+      scopedOptionPath = segments name;
+      optionPath = segments segment;
 
       arguments =
         item: i:
@@ -214,7 +214,7 @@ let
       };
       memberOf =
         value: i:
-        andThen (optionPath i) (
+        andThen (scopedOptionPath i) (
           option: next: andThen (operands next) (args: yield (require "member" option args value))
         );
 
@@ -225,7 +225,7 @@ let
             value: next: if isWord "in" next then memberOf value (next + 1) else unexpected next "in"
           )
         else
-          andThen (optionPath i) (
+          andThen (scopedOptionPath i) (
             names: next:
             if is "(" next then
               andThen (arguments expression next) (applied i names next)
@@ -437,8 +437,7 @@ let
           )
         )
       );
-      # A path in a NixOS configuration, which has no scope.
-      option = report (complete (segments segment 0));
+      option = report (complete (optionPath 0));
       requirement = report (
         andThen (complete (clause 0)) (
           c: end:

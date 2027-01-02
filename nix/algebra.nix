@@ -176,9 +176,6 @@ lattice
 
   unsafeBlocks = requirement: value.sortOn blockOrder (attrValues (open requirement).blocks);
 
-  # The parts that a requirement joins and that do not split further: E, M ∪ L(E)
-  # and U, each entry as a requirement of its own. Such a part lies below a join
-  # iff it lies below one of the joined requirements.
   atoms =
     requirement:
     let

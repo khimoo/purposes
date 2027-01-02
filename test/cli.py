@@ -405,12 +405,10 @@ def reason(*chain):
 
 
 def reasons(source):
-    """`why` names the calls that state something and the selected calls that need it."""
     source.write_text(PURPOSES, encoding="utf-8")
     desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
     mono, fonts, web = call("mono", "box"), call("fonts", "box", "alice"), call("web", "oci")
 
-    # A setting on another machine still leads back to the call that needs it.
     enabled = setting("set", "nixos.web.enable", ["oci"], True)
     from_web = {
         "declaredBy": [node(source, 18, "web", "oci")],
@@ -436,7 +434,6 @@ nixos.web.enable(oci) = true
     web(oci)
 """
 
-    # Every scope leads to the option path of the machine, and a prefix finds what lies below it.
     def found(*args):
         return [(s["option"], s["args"], s["value"]) for s in output("why", *args, source, "--json")["settings"]]
 
@@ -447,7 +444,6 @@ nixos.web.enable(oci) = true
     assert found("box", "users.users.alice.extraGroups") == [("account.extraGroups", ["box", "alice"], "wheel")]
     assert found("box", 'p."q.r"') == found("box", '"p"') == [('nixos.p."q.r"', ["box"], 1)]
     assert found("box", "p.q.r") == found("box", "option") == []
-    # An option that lies inside a declared value belongs to that setting.
     assert found("oci", "web.enable.inner") == [("nixos.web.enable", ["oci"], True)]
     assert text("why", "box", "p.q.r", source) == """\
 box: p.q.r
@@ -456,7 +452,6 @@ box: p.q.r
 """
     assert "Unsafe" not in text("why", "oci", "p.q.r", source)
 
-    # Of two ways to shell, the shorter one counts.
     wheel = output("why", 'account.extraGroups(box, alice) has "wheel"', source, "--json")
     assert wheel == {
         "kind": "requirement",
@@ -466,7 +461,6 @@ box: p.q.r
         "requiredBy": [reason(desk, shell), reason(laptop, shell), reason(shell)],
     }
     assert output(source, "why", "wheel in account.extraGroups(box, alice)", "--json") == wheel
-    # An exact list answers for its members.
     member = output("why", "nixos.fonts(box) has mono", "--props", source, "--json")
     assert member["declaredBy"] == [node(source, 10, "fonts", "box", "alice"), node(source, 14, "mono", "box")]
     assert member["requiredBy"] == [reason(laptop, fonts), reason(mono)]
@@ -478,7 +472,6 @@ box: p.q.r
         "kind": "call", **node(source, 18, "web", "oci"),
         "reached": True, "covered": True, "requiredBy": from_web["requiredBy"],
     }
-    # A call outside the selection needs a rule, and the selection can cover it all the same.
     for target, covered, line in (
         ("idle(oci)", True, "  no selected call reaches it, but the selection covers its requirements"),
         ("idle(box)", False, "  no selected call reaches it, and the selection does not cover its requirements"),
@@ -492,13 +485,11 @@ box: p.q.r
 
 
 def removals(source):
-    """`remove` separates what only the removed call needs from what others keep."""
     source.write_text(PURPOSES, encoding="utf-8")
     desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
     mono, web = call("mono", "box"), call("web", "oci")
     nothing = {"calls": [], "settings": [], "unsafe": []}
 
-    # The exact list leaves, and the member that mono(box) asks for stays.
     answer = output("remove", "laptop(box, alice)", source, "--json")
     assert answer == {
         "target": laptop,
@@ -537,7 +528,6 @@ kept settings:
     <- mono(box)
 """
 
-    # The calls that stay can belong to another machine.
     assert output("remove", "desk(box, alice)", source, "--json") == {
         "target": desk,
         "removed": {
@@ -553,7 +543,6 @@ kept settings:
             ],
         },
     }
-    # The selection also reaches this call without naming it.
     assert output("remove", "web(oci)", source, "--json") == {
         "target": web, "removed": nothing, "kept": {**nothing, "calls": [{**node(source, 18, "web", "oci"), "by": [desk]}]},
     }
@@ -566,7 +555,6 @@ kept calls:
   web(oci) at {source}:18:1
     <- desk(box, alice)
 """
-    # Scopes that only the backend refuses take part like any other.
     gone = output("remove", "mono(box)", source, "--json")
     assert gone["removed"]["settings"] == [setting("set", "custom.option", ["box"], 1)]
     assert [entry["scope"] for entry in gone["removed"]["unsafe"]] == ["custom"]
@@ -763,7 +751,6 @@ select { all(box) }
 
 
 def flakes():
-    """--flake looks inside the modules that the DSL cannot read."""
     if LIBRARY is None:
         print("skipped the flake test, which needs the lib directory of nixpkgs")
         return
@@ -775,7 +762,7 @@ def flakes():
         for name, content in FLAKE.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(content, encoding="utf-8")
-        # A private store, because the check runs without a Nix daemon.
+        # The build sandbox of checks.cli has no Nix daemon, so the store is private.
         env = {
             "NIX_REMOTE": f"{temp}/store", "NIX_STATE_DIR": f"{temp}/state", "NIX_CONF_DIR": temp, "HOME": temp,
             "NIX_CONFIG": "substitute = false\nflake-registry =",
@@ -784,29 +771,24 @@ def flakes():
 
         def why(option, *args):
             answer = output("why", "box", option, "--props", "props", "--flake", ".", "--json", *args, **here)
-            assert "hostUnsafe" not in answer and "path" not in answer
+            assert "candidateUnsafe" not in answer and "path" not in answer
             rules = [s["declaredBy"][0]["call"]["name"] for s in answer["settings"]]
             return rules, [b["declaredBy"][0]["call"] for b in answer["unsafe"]], answer["external"]
 
         direct, nested, outside = (call(name, "box") for name in ("direct", "nested", "outside"))
         alice, bob = (call("person", "box", name) for name in ("alice", "bob"))
-        # A module leads back to its block through the files that import it. A rule appears once, as a setting.
         assert why("list") == (["all", "stated"], [direct, nested], ["host.nix"])
         assert why("group") == why("group.list")[:2] + (["options.nix"],)
-        # Even a file that lies outside the DSL's sources leads back to a block.
         assert why("group.list") == ([], [outside], [])
-        # What no module sets has its default, if the option has one.
         assert why("group.unset") == ([], [], ["options.nix"])
         assert why("empty") == ([], [], [])
 
-        # Attributes count one by one, and a disabled definition does not count.
         assert why("sysctl.a") == ([], [], ["host.nix"])
         assert why('sysctl."a.b"') == ([], [direct], [])
         assert why("settings.free") == ([], [direct], [])
         assert why("settings.declared") == (["stated"], [], [])
         assert why("settings.list") == ([], [direct], [])
 
-        # Two homes share the place of a block, but each has its own.
         assert why("list", "--user", "alice") == ([], [alice], [])
         assert why("home-manager.users.bob.list") == ([], [nested, bob], [])
         assert why("inner.alice", "--user", "alice") == ([], [alice], ["host.nix"])
@@ -818,7 +800,6 @@ def flakes():
             "declaredBy": [{"call": outside, "location": place}],
             "requiredBy": [reason(call("all", "box"), outside)],
         }]
-        # The DSL files need not be named from the root of the flake.
         assert text("why", "box", "inner.alice", "--user", "alice", "rules.dsl", "--flake", "..", cwd=root / "props", env=env) == """\
 box: home-manager.users.alice.inner.alice
 

@@ -297,8 +297,6 @@ let
     assert fails ((right (run program [ ])).connection.lower [ (id "extra(box)") ]);
     true;
 
-  # `why` and `remove` explain a selection atom by atom, which needs atoms that
-  # no join can produce from parts.
   explanations =
     let
       program = ''
@@ -328,7 +326,6 @@ let
       universe = map (n: ground.callId n.call) nodes;
       nodeOf = c: lib.findFirst (n: n.call == c) null nodes;
       reach = calls: lib.unique (lib.concatMap (c: [ c ] ++ reach (nodeOf c).calls) calls);
-      # The requirement that an entry of an explanation states.
       atom =
         entry:
         if entry ? code then
@@ -351,8 +348,12 @@ let
         && forAll reason.requiredBy (
           { root, chain }:
           equal "a chain starts at its root" root (builtins.head chain)
-          && builtins.elem (lib.last chain) (calls reason.declaredBy)
-          && builtins.all lib.id (lib.zipListsWith isEdge chain (builtins.tail chain))
+          && equal "a chain ends at a declaring call" true (
+            builtins.elem (lib.last chain) (calls reason.declaredBy)
+          )
+          && equal "a chain follows calls" true (
+            builtins.all lib.id (lib.zipListsWith isEdge chain (builtins.tail chain))
+          )
         );
 
       removal =
@@ -365,31 +366,34 @@ let
           lost = joinAll (map atom (entries removed));
         in
         equal "what stays and what goes make up the selection" forward (join after lost)
-        && forAll (entries removed) (entry: !below (atom entry) after)
+        && forAll (entries removed) (
+          entry: equal "a removed entry still holds" false (below (atom entry) after)
+        )
         && equal "the removed calls" (sort (
           map ground.callId (lib.subtractLists (reach remaining) (reach roots))
         )) (sort (map ground.callId (calls removed.calls)))
         && forAll (entries kept) (
           entry:
-          below (atom entry) after
-          && entry.by != [ ]
+          equal "a kept entry still holds" true (below (atom entry) after)
+          && equal "a kept entry lacks a root" false (entry.by == [ ])
           && equal "the roots that keep an entry" (needing (atom entry) remaining) entry.by
         )
         && forAll kept.calls (
           entry:
-          entry.by != [ ]
+          equal "a kept call lacks a root" false (entry.by == [ ])
           && equal "the roots that keep a call" (builtins.filter (
             r: builtins.elem entry.call (reach [ r ])
           ) remaining) entry.by
         )
-        # Nothing that the removed calls asked for goes unmentioned.
-        && below (joinAll (map (entry: (nodeOf entry.call).direct) removed.calls)) (
-          joinAll (
-            [
-              lost
-              (lower (map ground.callId (calls kept.calls)))
-            ]
-            ++ map atom (entries kept)
+        && equal "the answer accounts for every requirement of the removed calls" true (
+          below (joinAll (map (entry: (nodeOf entry.call).direct) removed.calls)) (
+            joinAll (
+              [
+                lost
+                (lower (map ground.callId (calls kept.calls)))
+              ]
+              ++ map atom (entries kept)
+            )
           )
         );
       summary =
@@ -431,7 +435,6 @@ let
         )
       );
     assert forAll roots removal;
-    # A list goes, and the member that another root asked for stays.
     assert equal "a partly retained list" {
       removed = {
         calls = [ "exact" ];
@@ -444,7 +447,6 @@ let
         unsafe = 0;
       };
     } (summary "exact(box)");
-    # The remaining call of the same rule still needs the block.
     assert equal "a block shared by two calls" {
       removed = {
         calls = [ "tag" ];
@@ -457,7 +459,6 @@ let
         unsafe = 1;
       };
     } (summary "tag(box, 1)");
-    # Another root calls this one, so nothing changes.
     assert equal "a redundant root" {
       removed = {
         calls = [ ];
@@ -489,10 +490,9 @@ let
           (explanation.whyOption {
             host = "box";
             option = [ "any" ];
-          }).hostUnsafe;
+          }).candidateUnsafe;
       in
       equal "the blocks of a host" 2 (builtins.length blocks) && forAll blocks (b: explains (atom b) b);
-    # outer reaches shared directly and through inner.
     assert equal "the shortest chains" [
       [
         "exact"

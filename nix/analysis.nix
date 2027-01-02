@@ -6,7 +6,11 @@ let
   parser = import ./parser.nix;
   scopes = import ./scopes.nix;
   value = import ./value.nix;
-  inherit (import ./result.nix) bind fail ok;
+  inherit (import ./result.nix)
+    bind
+    fail
+    ok
+    ;
 
   keyFields = key: {
     option = parser.showOption (builtins.elemAt key 0);
@@ -78,8 +82,6 @@ let
       )
     );
 
-  # Explains a result of `analyze`: what one selected call adds to the others,
-  # and which selected calls are the reason for something.
   explain =
     {
       connection,
@@ -111,11 +113,10 @@ let
           };
         }) nodes
       );
-      # In the order of the report.
       ordered = map (node: graph.${ground.callId node.call}) nodes;
 
-      # Every call reached from the given ones, with a shortest chain of calls to
-      # it. The closure visits breadth first and keeps the first way to a call.
+      # `builtins.genericClosure` visits breadth first and keeps the first path to
+      # each call.
       walk =
         calls:
         builtins.genericClosure {
@@ -123,15 +124,12 @@ let
             key = ground.callId call;
             chain = [ call ];
           }) calls;
-          # Forcing the chain here keeps long ones off the stack.
           operator =
             step:
-            builtins.seq step.chain (
-              map (call: {
-                key = ground.callId call;
-                chain = step.chain ++ [ call ];
-              }) graph.${step.key}.calls
-            );
+            map (call: {
+              key = ground.callId call;
+              chain = step.chain ++ [ call ];
+            }) graph.${step.key}.calls;
         };
       reached = calls: setOf (map (step: step.key) (walk calls));
 
@@ -144,8 +142,7 @@ let
       }) report.roots;
 
       place = node: { inherit (node) call location; };
-      # The roots that `need` selects, each with its way to the nearest call in
-      # `targets`, a set of identities.
+
       requiredBy =
         need: targets:
         map (root: {
@@ -153,8 +150,6 @@ let
           inherit (head (filter (step: targets ? ${step.key}) root.steps)) chain;
         }) (filter need roots);
 
-      # The reason for an atom: the calls that state it themselves, and the roots
-      # that need it.
       reason =
         atom:
         let
@@ -168,8 +163,6 @@ let
         };
     in
     {
-      # What the selection loses without `target`, and what the calls that it
-      # loses share with the remaining ones.
       remove =
         target:
         let
@@ -183,10 +176,9 @@ let
           frontier = setOf ([ id ] ++ concatMap (node: map ground.callId node.calls) lost);
           kept = filter (node: frontier ? ${node.id} && still ? ${node.id}) ordered;
 
-          # The kept calls account for these requirements already.
-          covered = connection.lower (map (node: node.id) kept);
+          coveredByKept = connection.lower (map (node: node.id) kept);
           removedAtoms = filter (atom: !algebra.below atom after) (algebra.atoms forward);
-          keptAtoms = filter (atom: algebra.below atom after && !algebra.below atom covered) (
+          keptAtoms = filter (atom: algebra.below atom after && !algebra.below atom coveredByKept) (
             algebra.atoms (algebra.joinAll (map (node: node.direct) lost))
           );
 
@@ -213,9 +205,6 @@ let
               };
           };
 
-      # The settings of `host` at an option path, above it or below it. The unsafe
-      # blocks are those that could define the option, because the DSL cannot tell
-      # what they set.
       whyOption =
         { host, option }:
         let
@@ -230,8 +219,7 @@ let
               );
             in
             builtins.all (i: elemAt path i == elemAt option i) shared;
-          # Other scopes than those of the backend have no place on a machine.
-          lies = place: place ? value && place.value.machine == host && overlaps place.value.path;
+          mayDefine = place: place ? value && place.value.machine == host && overlaps place.value.path;
         in
         {
           kind = "option";
@@ -239,18 +227,17 @@ let
           option = parser.showOption option;
           path = option;
           settings = map (s: showSetting s // reason (algebra.setting s)) (
-            filter (s: lies (scopes.projectSetting s)) (algebra.settings forward)
+            filter (s: mayDefine (scopes.projectSetting s)) (algebra.settings forward)
           );
-          hostUnsafe = map (b: b // reason (algebra.embed b)) (
-            filter (b: lies (scopes.projectBlock b)) (algebra.unsafeBlocks forward)
+          candidateUnsafe = map (b: b // reason (algebra.embed b)) (
+            filter (b: mayDefine (scopes.projectBlock b)) (algebra.unsafeBlocks forward)
           );
         };
 
-      # `requirement` is a parsed requirement, which states a single atom.
       whyRequirement =
-        requirement:
+        clause:
         let
-          atom = algebra.stated requirement;
+          atom = algebra.stated clause;
         in
         {
           kind = "requirement";
@@ -259,7 +246,6 @@ let
         }
         // reason atom;
 
-      # `call` has to be a root or a candidate of the analysis.
       whyCall =
         call:
         let

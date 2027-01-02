@@ -1,6 +1,5 @@
 # Evaluated by cli/purposes.py. The request file is a JSON object with the
-# sources and with the arguments in command-line order. A subcommand adds its
-# question as `why` or `remove`.
+# sources and with the arguments in command-line order.
 { request }:
 let
   algebra = import ./algebra.nix;
@@ -32,9 +31,7 @@ let
       fail argument.error;
   collect = field: builtins.concatMap (item: if item ? ${field} then [ item.${field} ] else [ ]);
 
-  # Turns the result of the analysis into the answer. A question about a call
-  # adds it as a candidate, because the selection need not reach it.
-  answer =
+  queryPlan =
     {
       candidates ? [ ],
       from,
@@ -43,12 +40,12 @@ let
   question =
     if input ? remove then
       bind (prefix "remove" (parser.parseCall input.remove)) (
-        call: answer { from = result: prefix "remove" ((explain result).remove call); }
+        call: queryPlan { from = result: prefix "remove" ((explain result).remove call); }
       )
     else if input ? why && input.why ? option then
       bind (prefix "why" (parser.parseOption input.why.option)) (
         path:
-        answer {
+        queryPlan {
           from =
             result:
             ok (
@@ -65,16 +62,16 @@ let
         call = parser.parseCall input.why.target;
       in
       if requirement ? value then
-        answer { from = result: ok ((explain result).whyRequirement requirement.value); }
+        queryPlan { from = result: ok ((explain result).whyRequirement requirement.value); }
       else if call ? value then
-        answer {
+        queryPlan {
           candidates = [ call.value ];
           from = result: ok ((explain result).whyCall call.value);
         }
       else
         fail "why: expected '<host> <option>', a call, or a requirement"
     else
-      answer { from = result: ok result.report; };
+      queryPlan { from = result: ok result.report; };
 in
 bind (traverse read input.arguments) (
   arguments:

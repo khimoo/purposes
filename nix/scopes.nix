@@ -1,11 +1,7 @@
-# Where the scopes of the NixOS backend place options and unsafe blocks.
-#
-# The projections return errors as data, because the compiler accepts every
-# scope and only the backend refuses the unknown ones.
 let
   inherit (builtins) elemAt genList length;
   parser = import ./parser.nix;
-  inherit (import ./result.nix) bind fail ok;
+  inherit (import ./result.nix) fail ok;
 
   homeRoot = user: [
     "home-manager"
@@ -34,8 +30,8 @@ let
     };
   };
 
-  projectTarget =
-    name: args:
+  onTarget =
+    name: args: place:
     let
       scope = scopes.${name};
       named = i: builtins.isString (elemAt args i) && elemAt args i != "";
@@ -45,24 +41,25 @@ let
     else if length args < scope.arity || !builtins.all named (genList (i: i) scope.arity) then
       fail "${name} expects ${toString scope.arity} nonempty string arguments"
     else
-      ok {
+      place {
         machine = elemAt args 0;
         root = scope.root args;
         rest = genList (i: elemAt args (scope.arity + i)) (length args - scope.arity);
       };
+
+  optionSegments = setting: elemAt setting.key 0;
+  targetArguments = setting: elemAt setting.key 1;
 in
 {
   inherit homeRoot;
 
-  # The machine and option path of an entry of `settings`, whose key is an
-  # option with its arguments.
   projectSetting =
     setting:
     let
-      segments = elemAt setting.key 0;
+      segments = optionSegments setting;
       option = builtins.tail segments;
     in
-    bind (projectTarget (builtins.head segments) (elemAt setting.key 1)) (
+    onTarget (builtins.head segments) (targetArguments setting) (
       target:
       if target.rest != [ ] || option == [ ] then
         fail "invalid option or argument count for ${parser.showOption segments}"
@@ -73,10 +70,9 @@ in
         }
     );
 
-  # The machine and path where a block applies, and the values for its code.
   projectBlock =
     block:
-    bind (projectTarget block.scope block.args) (
+    onTarget block.scope block.args (
       target:
       ok {
         inherit (target) machine;

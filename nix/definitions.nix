@@ -1,5 +1,5 @@
-# The files that define an option of a NixOS configuration. cli/purposes.py
-# passes this text to `nix eval --apply`, so it cannot import other files.
+# cli/purposes.py passes this text to `nix eval --apply`, where pure evaluation
+# forbids importing other files.
 { host, option }:
 configurations:
 let
@@ -16,7 +16,6 @@ let
     configurations.${host} or (throw "purposes: the flake has no nixosConfigurations.${host}");
   isOption = node: node._type or null == "option";
 
-  # The values that mkIf, mkMerge, mkForce and the like stand for.
   discharge =
     value:
     let
@@ -32,37 +31,40 @@ let
       discharge value.content
     else
       [ value ];
-  # Whether the value of a definition has an attribute at the path.
-  holds =
+
+  definesPath =
     path: value:
     builtins.any (
       value:
-      path == [ ] || (isAttrs value && value ? ${head path} && holds (tail path) value.${head path})
+      path == [ ] || (isAttrs value && value ? ${head path} && definesPath (tail path) value.${head path})
     ) (discharge value);
 
-  # Whether a path leads to an option, into one, or to a set of options.
-  leads =
+  reachesOption =
     path: node:
-    isOption node || path == [ ] || (node ? ${head path} && leads (tail path) node.${head path});
+    isOption node
+    || path == [ ]
+    || (node ? ${head path} && reachesOption (tail path) node.${head path});
 
-  # The evaluated submodule on the way to the path, which has options and a
-  # module graph of its own. Null for options without submodules and for the
-  # attributes that a submodule accepts without declaring them.
-  enter =
+  enterSubmodule =
     meta: path:
     if path == [ ] then
       null
     else if meta ? configuration then
-      (if leads path meta.configuration.options then meta.configuration // { inherit path; } else null)
+      (
+        if reachesOption path meta.configuration.options then
+          meta.configuration // { inherit path; }
+        else
+          null
+      )
     else if meta ? attrs && meta.attrs ? ${head path} then
-      enter meta.attrs.${head path} (tail path)
+      enterSubmodule meta.attrs.${head path} (tail path)
     else
       null;
 
   find =
     graph: path: node:
     let
-      inner = enter (node.valueMeta
+      inner = enterSubmodule (node.valueMeta
         or (throw "purposes: why --flake needs the module system of NixOS 25.11 or later")
       ) path;
     in
@@ -81,10 +83,11 @@ let
     else
       {
         inherit graph;
-        files = map (d: toString d.file) (filter (d: holds path d.value) node.definitionsWithLocations);
+        files = map (d: toString d.file) (
+          filter (d: definesPath path d.value) node.definitionsWithLocations
+        );
       };
 
-  # The files of the modules that import a file, directly or not.
   importers =
     file: modules:
     concatMap (
@@ -103,7 +106,7 @@ let
   unique = items: attrNames (builtins.groupBy (item: item) items);
   found = find configuration.graph option configuration.options;
 in
-if !leads option configuration.options then
+if !reachesOption option configuration.options then
   throw "purposes: ${host} has no option ${builtins.concatStringsSep "." option}"
 else
   map (file: {

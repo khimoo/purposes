@@ -6,7 +6,7 @@ let
   ground = import ./ground.nix;
   parser = import ./parser.nix;
   inherit (import ./analysis.nix) analyze;
-  inherit (import ./result.nix) bind must traverse;
+  inherit (import ./result.nix) bind orThrow traverse;
 
   # A path or a derivation would become a string with a store path.
   checkInputs =
@@ -30,7 +30,7 @@ let
       "purposes: facts must be nested attribute sets of strings without store paths, integers, booleans or lists of these";
     {
       inherit (sources) load;
-      analysis = must (
+      analysis = orThrow (
         bind (ground.factDeclarations facts) (
           facts:
           bind (traverse parser.parseCall candidates) (

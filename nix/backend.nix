@@ -3,7 +3,7 @@
 let
   algebra = import ./algebra.nix;
   value = import ./value.nix;
-  inherit (import ./result.nix) must;
+  inherit (import ./result.nix) orThrow;
   inherit (import ./scopes.nix) homeRoot projectBlock projectSetting;
 
   # A package reference stays symbolic until the target module supplies pkgs.
@@ -31,7 +31,6 @@ let
     settings:
     { config, pkgs, ... }:
     let
-      # The module system names the rule in its own errors and in `files`.
       define =
         s:
         lib.setDefaultModuleLocation (showLocation (builtins.head s.origins).location) {
@@ -43,8 +42,6 @@ let
           actual = lib.attrByPath s.path null config;
           expected = resolve pkgs s.value;
           has = member: builtins.isList actual && builtins.elem member actual;
-          # Many rules can share a list, and the message names only those whose
-          # member is missing.
           broken =
             if s.op == "member" then builtins.filter (o: !has (resolve pkgs o.value)) s.origins else s.origins;
         in
@@ -59,7 +56,6 @@ let
     };
 
   showLocation = l: "${l.file}:${toString l.line}:${toString l.column}";
-  # Several calls of one rule are one place in the source.
   showOrigins =
     origins:
     lib.concatStringsSep ", " (
@@ -98,7 +94,7 @@ let
   placeSetting =
     s:
     let
-      place = must (projectSetting s);
+      place = orThrow (projectSetting s);
     in
     {
       inherit (s) op value;
@@ -109,7 +105,7 @@ let
   placeBlock =
     block:
     let
-      place = must (projectBlock block);
+      place = orThrow (projectBlock block);
     in
     assert lib.assertMsg (portable place.args)
       "purposes: cannot pass package references to unsafe at ${showLocation block}";
@@ -119,8 +115,8 @@ in
 {
   inherit portable;
 
-  # `forward` is a requirement, `nodes` are the calls whose direct requirements
-  # it joins, and `load` evaluates the code of a block.
+  # `forward` is a requirement, `nodes` explain where its settings come from,
+  # and `load` evaluates the code of a block.
   plan =
     {
       forward,
@@ -129,6 +125,7 @@ in
     }:
     let
       byMachine = lib.groupBy (item: item.machine);
+      byOption = lib.groupBy (s: value.id s.key);
       blocks = byMachine (map placeBlock (algebra.unsafeBlocks forward));
 
       # Two DSL keys can denote one option. Joining again, now with the concrete
@@ -153,16 +150,11 @@ in
         in
         "purposes: conflicting requirements for ${machine}.${lib.showOption conflict.key}: exactly ${show conflict.values}"
         + lib.optionalString (conflict.missing != [ ]) " without ${show conflict.missing}"
-        + " from ${showOrigins stated.${machine}.${value.id conflict.key}}";
+        + " from ${showOrigins directByOption.${machine}.${value.id conflict.key}}";
 
-      # What each call states itself, by machine and then by option path.
-      stated = lib.mapAttrs (_: lib.groupBy (s: value.id s.key)) (
-        byMachine (
-          lib.concatMap (
-            node: map (s: placeSetting s // { inherit (node) call location; }) (algebra.settings node.direct)
-          ) nodes
-        )
-      );
+      placeDirect =
+        node: map (s: placeSetting s // { inherit (node) call location; }) (algebra.settings node.direct);
+      directByOption = lib.mapAttrs (_: byOption) (byMachine (lib.concatMap placeDirect nodes));
 
       # One definition per option. The module system concatenates lists, so a
       # second definition of an exact list would change it.
@@ -177,12 +169,11 @@ in
             inherit op;
             path = key;
             value = if op == "set" then (builtins.head settings).value else map (s: s.value) settings;
-            # Beside an exact list, a rule can state a member that the list entails.
             origins = map (s: { inherit (s) call location value; }) (
-              builtins.filter (s: s.op == op) stated.${machine}.${id}
+              builtins.filter (s: s.op == op) directByOption.${machine}.${id}
             );
           }
-        ) (lib.groupBy (s: value.id s.key) (algebra.settings (concrete.${machine} or algebra.empty)));
+        ) (byOption (algebra.settings (concrete.${machine} or algebra.empty)));
 
       project =
         machine: root:

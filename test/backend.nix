@@ -532,7 +532,6 @@ assert builtins.all
     { home-manager.users.bob.test.fonts = lib.mkForce [ ]; }
   ];
 
-# A failed assertion names the rules whose demand no longer holds, in every scope.
 assert
   failures (evaluate [
     (world.nixos "client")
@@ -554,8 +553,6 @@ assert
   failures (evaluateHome [ (scoped.standalone "overridden" "alice") ]) == [
     "purposes: test.fonts failed set (from font at ${toString ./scopes/rules.dsl}:6:1)"
   ];
-# Two rules that agree on an exact list define it once, and both demand it. The
-# module system attributes the definition to the first.
 assert
   let
     source = sourceOf ''
@@ -579,7 +576,6 @@ assert
       (plan.nixos "m")
       { test.fonts = lib.mkForce [ "b" ]; }
     ]) == [ "purposes: test.fonts failed set (from one at ${source}:1:1, two at ${source}:2:1)" ];
-# The definitions that reach a home carry their place in the DSL too.
 assert
   sorted (systemFor pkgs [ (scoped.nixos "overridden") ]).options.home-manager.users.files == [
     "${toString ./scopes/rules.dsl}:27:21"
