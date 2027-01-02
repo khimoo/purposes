@@ -6,9 +6,7 @@ let
   ground = import ./ground.nix;
   parser = import ./parser.nix;
   inherit (import ./analysis.nix) analyze;
-  inherit (import ./result.nix) bind traverse;
-
-  must = result: if result ? error then throw "purposes: ${result.error}" else result.value;
+  inherit (import ./result.nix) bind must traverse;
 
   # A path or a derivation would become a string with a store path.
   checkInputs =

@@ -3,6 +3,8 @@
 let
   algebra = import ./algebra.nix;
   value = import ./value.nix;
+  inherit (import ./result.nix) must;
+  inherit (import ./scopes.nix) homeRoot projectBlock projectSetting;
 
   # A package reference stays symbolic until the target module supplies pkgs.
   resolve =
@@ -77,77 +79,25 @@ let
     else
       { config = lib.setAttrByPath block.path ({ ... }: wrapper); };
 
-  homeRoot = user: [
-    "home-manager"
-    "users"
-    user
-  ];
-
-  # A scope consumes the leading arguments, a machine first, and places the
-  # option or block below a root on that machine.
-  scopes = {
-    nixos = {
-      arity = 1;
-      root = _: [ ];
-    };
-    home = {
-      arity = 2;
-      root = args: homeRoot (builtins.elemAt args 1);
-    };
-    account = {
-      arity = 2;
-      root = args: [
-        "users"
-        "users"
-        (builtins.elemAt args 1)
-      ];
-    };
-  };
-
-  target =
-    name: args:
-    let
-      scope = scopes.${name} or (throw "purposes: unknown scope ${name}");
-    in
-    assert lib.assertMsg (
-      builtins.length args >= scope.arity
-      && builtins.all (v: builtins.isString v && v != "") (lib.take scope.arity args)
-    ) "purposes: ${name} expects ${toString scope.arity} nonempty string arguments";
-    {
-      machine = builtins.head args;
-      root = scope.root args;
-      rest = lib.drop scope.arity args;
-    };
-
   placeSetting =
     s:
     let
-      segments = builtins.elemAt s.key 0;
-      place = target (builtins.head segments) (builtins.elemAt s.key 1);
-      option = builtins.tail segments;
+      place = must (projectSetting s);
     in
-    assert lib.assertMsg (
-      place.rest == [ ] && option != [ ]
-    ) "purposes: invalid option or argument count for ${lib.showOption segments}";
     {
       inherit (s) op value;
       inherit (place) machine;
-      key = place.root ++ option;
+      key = place.path;
     };
 
   placeBlock =
     block:
     let
-      place = target block.scope block.args;
+      place = must (projectBlock block);
     in
-    assert lib.assertMsg (portable place.rest)
+    assert lib.assertMsg (portable place.args)
       "purposes: cannot pass package references to unsafe at ${showLocation block}";
-    block
-    // {
-      inherit (place) machine;
-      path = place.root;
-      args = place.rest;
-    };
+    block // place;
 
 in
 {
