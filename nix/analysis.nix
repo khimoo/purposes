@@ -213,8 +213,9 @@ let
               };
           };
 
-      # The settings of `host` at an option path, above it or below it, and the
-      # unsafe blocks that could define the option as well.
+      # The settings of `host` at an option path, above it or below it. The unsafe
+      # blocks are those that could define the option, because the DSL cannot tell
+      # what they set.
       whyOption =
         { host, option }:
         let
@@ -236,6 +237,7 @@ let
           kind = "option";
           inherit host;
           option = parser.showOption option;
+          path = option;
           settings = map (s: showSetting s // reason (algebra.setting s)) (
             filter (s: lies (scopes.projectSetting s)) (algebra.settings forward)
           );

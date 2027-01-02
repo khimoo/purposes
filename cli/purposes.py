@@ -2,7 +2,9 @@
 
 usage: purposes.py NIX_INSTANTIATE CLI_NIX [ARGUMENT]...
 
-This wrapper reads files and arguments. nix/cli.nix does everything else.
+This wrapper reads files and arguments, and prints the answers as text or JSON.
+nix/cli.nix does everything else, except that nix/definitions.nix looks into a
+NixOS configuration for --flake.
 """
 from dataclasses import dataclass, field
 import json
@@ -17,7 +19,7 @@ import tempfile
 USAGE = """\
 usage: purposes (PATH | [--props PATH]... [--source NAME FILE]...)
                 [--candidate CALL]... [--have REQUIREMENT]... [--facts JSON]
-       purposes why HOST OPTION SOURCES [--user USER] [--facts JSON] [--json]
+       purposes why HOST OPTION SOURCES [--user USER] [--flake FLAKE] [--facts JSON] [--json]
        purposes why (CALL | REQUIREMENT) SOURCES [--facts JSON] [--json]
        purposes remove CALL SOURCES [--facts JSON] [--json]
 Selections come from select blocks in the DSL.
@@ -30,6 +32,7 @@ remove             show what the selection loses without one of its calls
 --candidate CALL   include a call in the analysis without selecting it
 --have REQUIREMENT suppose that a concrete setting holds
 --user USER        look up OPTION in the home of USER on HOST
+--flake FLAKE      evaluate HOST in FLAKE, and name the unsafe blocks and other modules that define OPTION
 --json             write JSON instead of text"""
 
 # Nix sorts attribute names. The output puts them in reading order.
@@ -38,7 +41,7 @@ ORDER = {name: index for index, name in enumerate((
     "kind", "host", "target", "requirement", "active", "removed", "kept", "root", "chain",
     "call", "location", "calls", "direct", "transitive", "reached", "covered",
     "name", "file", "line", "column", "scope", "op", "option", "args", "value", "values", "missing", "code", "ref",
-    "settings", "unsafe", "declaredBy", "requiredBy", "by",
+    "settings", "unsafe", "external", "declaredBy", "requiredBy", "by",
 ))}
 
 
@@ -54,6 +57,7 @@ class Arguments:
     named: list = field(default_factory=list)
     steps: list = field(default_factory=list)
     question: dict = field(default_factory=dict)
+    flake: str = None
     json: bool = False
 
     def stop(self, message):
@@ -90,7 +94,7 @@ def parse_arguments(arguments):
                 return parsed.stop("--facts: expected a JSON object of facts")
         elif flag == "--json":
             parsed.json = True
-        elif flag == "--user" and rest and flag[2:] not in options:
+        elif flag in ("--user", "--flake") and rest and flag[2:] not in options:
             options[flag[2:]] = rest.pop(0)
         elif flag.startswith("--"):
             return parsed.stop(USAGE)
@@ -120,6 +124,7 @@ def parse_arguments(arguments):
     if not parsed.paths and not parsed.named:
         return parsed.stop(USAGE)
     if command == "why" and len(words) == 2:
+        parsed.flake = options.pop("flake", None)
         parsed.question = {"why": {"host": words[0], "option": words[1], **options}}
     elif len(words) != 1 or options:
         return parsed.stop(USAGE)
@@ -257,6 +262,47 @@ def evaluate(nix, program, request):
     return answer["value"]
 
 
+def definitions(nix, program, flake, host, path):
+    """The files that define an option of a configuration in a flake, each with the files that import it."""
+    command = Path(nix).with_name("nix")
+    # JSON text has no control characters, so its quoted form is a Nix string once $ is escaped.
+    arguments = json.dumps(json.dumps({"host": host, "option": path}), ensure_ascii=False).replace("$", r"\$")
+    function = Path(program).with_name("definitions.nix").read_text(encoding="utf-8")
+    result = subprocess.run(
+        [
+            command if command.exists() else "nix", "eval", "--extra-experimental-features", "nix-command flakes",
+            "--no-write-lock-file", "--json", f"{flake}#nixosConfigurations",
+            "--apply", f"({function}) (builtins.fromJSON {arguments})",
+        ],
+        capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Failure(result.stderr.decode("utf-8", "replace").rstrip("\n"))
+    return json.loads(result.stdout)
+
+
+def attribute(answer, found):
+    """Assign the files that define an option to unsafe blocks, or else to modules outside the DSL."""
+    def below_store(file):
+        return re.sub(r"^/nix/store/[^/]+/", "", file)
+
+    # The flake holds a copy of each DSL file, so the paths agree below its root.
+    def among(files, place):
+        full = os.path.abspath(show_place(place))
+        return any(full.endswith("/" + below_store(file).lstrip("/")) for file in files)
+
+    rules = [node["location"] for setting in answer["settings"] for node in setting["declaredBy"]]
+    unsafe, external = [], set()
+    for definition in found:
+        files = [definition["file"], *definition["importers"]]
+        blocks = [block for block in answer["hostUnsafe"] if among(files, block)]
+        unsafe += blocks
+        if not blocks and not any(among(files[:1], rule) for rule in rules):
+            external.add(below_store(definition["file"]))
+    answer["unsafe"] = [block for block in answer["hostUnsafe"] if block in unsafe]
+    answer["external"] = sorted(external)
+
+
 def ordered(value):
     if isinstance(value, dict):
         return {key: ordered(value[key]) for key in sorted(value, key=ORDER.__getitem__)}
@@ -331,8 +377,16 @@ def show_why(answer):
         yield f"{answer['host']}: {answer['option']}"
         for setting in answer["settings"]:
             yield from ("", show_setting(setting), *show_reason(setting))
-        if not answer["settings"]:
+        for block in answer.get("unsafe", []):
+            yield from ("", show_block(block), *show_reason(block))
+        if answer.get("external"):
+            yield from ("", "outside purposes DSL:", *(f"  {file}" for file in answer["external"]))
+        if "unsafe" not in answer and not answer["settings"]:
             yield "  no rule declares this option"
+            if answer["hostUnsafe"]:
+                yield f"  Unsafe blocks on {answer['host']} may define it. Add --flake FLAKE to look inside them."
+        elif not any(answer.get(part) for part in ("settings", "unsafe", "external")):
+            yield "  nothing defines this option"
 
 
 def show_remove(answer):
@@ -364,13 +418,13 @@ def main(nix, program, *arguments):
         except Failure as failure:
             parsed.stop(str(failure))
     answer = evaluate(nix, program, {"sources": sources, "arguments": parsed.steps, **parsed.question})
-    unopened = answer.pop("hostUnsafe", [])
-    if parsed.json or not parsed.question:
-        return json.dumps(ordered(answer), ensure_ascii=False, separators=(",", ":"))
-    lines = [*(show_remove if "remove" in parsed.question else show_why)(answer)]
-    if unopened and not answer["settings"]:
-        lines.append(f"  Unsafe blocks on {answer['host']} may define it.")
-    return "\n".join(lines)
+    if parsed.flake is not None:
+        attribute(answer, definitions(nix, program, parsed.flake, answer["host"], answer["path"]))
+    if parsed.question and not parsed.json:
+        return "\n".join((show_remove if "remove" in parsed.question else show_why)(answer))
+    for internal in ("hostUnsafe", "path"):
+        answer.pop(internal, None)
+    return json.dumps(ordered(answer), ensure_ascii=False, separators=(",", ":"))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,30 +9,31 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def run(*args, cwd=HERE):
+def run(*args, cwd=HERE, env=None):
     return subprocess.run(
         [str(EXECUTABLE), *map(str, args)],
         cwd=cwd,
+        env={**os.environ, **(env or {})},
         capture_output=True,
         text=True,
         check=False,
     )
 
 
-def output(*args, cwd=HERE):
-    result = run(*args, cwd=cwd)
+def output(*args, **where):
+    result = run(*args, **where)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def text(*args, cwd=HERE):
-    result = run(*args, cwd=cwd)
+def text(*args, **where):
+    result = run(*args, **where)
     assert result.returncode == 0, result.stderr
     return result.stdout
 
 
-def failure(args, message, cwd=HERE):
-    result = run(*args, cwd=cwd)
+def failure(args, message, **where):
+    result = run(*args, **where)
     assert result.returncode != 0 and not result.stdout, (args, result)
     assert message in result.stderr, (message, result.stderr)
     return result.stderr
@@ -76,6 +78,7 @@ def main():
         ):
             check(source)
     projects()
+    flakes()
 
     example = output(HERE.parent / "examples" / "users.dsl")
     assert example["conflicts"] == []
@@ -449,7 +452,7 @@ nixos.web.enable(oci) = true
     assert text("why", "box", "p.q.r", source) == """\
 box: p.q.r
   no rule declares this option
-  Unsafe blocks on box may define it.
+  Unsafe blocks on box may define it. Add --flake FLAKE to look inside them.
 """
     assert "Unsafe" not in text("why", "oci", "p.q.r", source)
 
@@ -590,7 +593,8 @@ def question_arguments(source):
         ["why", "a(box)", source, "--candidate", "a(box)"], ["remove", "a(box)", source, "--have", "x(box) = 1"],
         ["why", "a(box)", source, "--user", "alice"], ["remove", "a(box)", source, "--user", "alice"],
         ["why", "box", "x", source, "--user", "alice", "--user", "bob"], ["why", "box", "x", source, "--unknown"],
-        [source, "--json"], [source, "--user", "alice"],
+        ["why", "a(box)", source, "--flake", "."], ["remove", "a(box)", source, "--flake", "."],
+        [source, "--json"], [source, "--user", "alice"], [source, "--flake", "."],
     ):
         failure(bad, "usage:")
 
@@ -681,8 +685,160 @@ def projects():
         )
 
 
+FLAKE = {
+    "flake.nix": """
+{
+  outputs = _: let
+    lib = import ./lib;
+    plan = (import ./purposes { inherit lib; }).compile { from = [ ./props ]; };
+  in {
+    nixosConfigurations.box = lib.evalModules {
+      specialArgs = { pkgs = { }; outside = ./outside.nix; };
+      modules = [ ./options.nix ./host.nix (plan.nixos "box") ];
+    };
+  };
+}
+""",
+    "options.nix": """
+{ lib, ... }:
+let
+  inherit (lib) types;
+  list = lib.mkOption { type = types.listOf types.str; default = [ ]; };
+in
+{
+  options = {
+    inherit list;
+    group = { inherit list; unset = list; };
+    empty = lib.mkOption { type = types.str; };
+    assertions = lib.mkOption { type = types.listOf types.attrs; };
+    sysctl = lib.mkOption { type = types.attrsOf types.int; default = { }; };
+    settings = lib.mkOption {
+      type = types.submodule { freeformType = types.attrsOf types.int; options = { inherit list; }; };
+    };
+    home-manager.users = lib.mkOption {
+      type = types.attrsOf (types.submodule ({ name, ... }: {
+        options = { inherit list; inner.${name} = list; };
+      }));
+    };
+  };
+}
+""",
+    "host.nix": """
+{ lib, ... }:
+{
+  list = [ "host" ];
+  sysctl = lib.mkMerge [ { a = 1; } { "a.b" = lib.mkIf false 1; } ];
+  home-manager.users.alice = { ... }: { inner.alice = [ "host" ]; };
+}
+""",
+    "outside.nix": """{ group.list = [ "outside" ]; }\n""",
+    "props/rules.dsl": """\
+all(m) <= { stated(m), direct(m), nested(m), outside(m), person(m, alice), person(m, bob), nixos.list(m) has all }
+stated(m) <= { nixos.list(m) has stated, nixos.settings.declared(m) = 1 }
+direct(m) <= { nixos.unsafe(m) ```nix
+  { lib, ... }: {
+    list = [ "direct" ];
+    sysctl."a.b" = lib.mkForce 2;
+    settings = { free = 1; list = [ "direct" ]; };
+  }
+  ```
+}
+nested(m) <= { nixos.unsafe(m) ```nix
+  import ./modules
+  ```
+}
+outside(m) <= { nixos.unsafe(m) ```nix
+  { outside, ... }: { imports = [ outside ]; }
+  ```
+}
+person(m, u) <= { home.unsafe(m, u, u) ```nix
+  user: { list = [ user ]; inner.${user} = [ "rule" ]; }
+  ```
+}
+select { all(box) }
+""",
+    "props/modules/default.nix": "{ imports = [ ../shared.nix ]; }\n",
+    "props/shared.nix": """{ list = [ "shared" ]; home-manager.users.bob.list = [ "shared" ]; }\n""",
+}
+
+
+def flakes():
+    """--flake looks inside the modules that the DSL cannot read."""
+    if LIBRARY is None:
+        print("skipped the flake test, which needs the lib directory of nixpkgs")
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve() / "flake"
+        shutil.copytree(LIBRARY, root / "lib")
+        shutil.copytree(HERE.parent / "nix", root / "purposes")
+        subprocess.run(["chmod", "-R", "u+w", root], check=True)
+        for name, content in FLAKE.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(content, encoding="utf-8")
+        # A private store, because the check runs without a Nix daemon.
+        env = {
+            "NIX_REMOTE": f"{temp}/store", "NIX_STATE_DIR": f"{temp}/state", "NIX_CONF_DIR": temp, "HOME": temp,
+            "NIX_CONFIG": "substitute = false\nflake-registry =",
+        }
+        here = {"cwd": root, "env": env}
+
+        def why(option, *args):
+            answer = output("why", "box", option, "--props", "props", "--flake", ".", "--json", *args, **here)
+            assert "hostUnsafe" not in answer and "path" not in answer
+            rules = [s["declaredBy"][0]["call"]["name"] for s in answer["settings"]]
+            return rules, [b["declaredBy"][0]["call"] for b in answer["unsafe"]], answer["external"]
+
+        direct, nested, outside = (call(name, "box") for name in ("direct", "nested", "outside"))
+        alice, bob = (call("person", "box", name) for name in ("alice", "bob"))
+        # A module leads back to its block through the files that import it. A rule appears once, as a setting.
+        assert why("list") == (["all", "stated"], [direct, nested], ["host.nix"])
+        assert why("group") == why("group.list")[:2] + (["options.nix"],)
+        # Even a file that lies outside the DSL's sources leads back to a block.
+        assert why("group.list") == ([], [outside], [])
+        # What no module sets has its default, if the option has one.
+        assert why("group.unset") == ([], [], ["options.nix"])
+        assert why("empty") == ([], [], [])
+
+        # Attributes count one by one, and a disabled definition does not count.
+        assert why("sysctl.a") == ([], [], ["host.nix"])
+        assert why('sysctl."a.b"') == ([], [direct], [])
+        assert why("settings.free") == ([], [direct], [])
+        assert why("settings.declared") == (["stated"], [], [])
+        assert why("settings.list") == ([], [direct], [])
+
+        # Two homes share the place of a block, but each has its own.
+        assert why("list", "--user", "alice") == ([], [alice], [])
+        assert why("home-manager.users.bob.list") == ([], [nested, bob], [])
+        assert why("inner.alice", "--user", "alice") == ([], [alice], ["host.nix"])
+
+        answer = output("why", "box", "group.list", "--props", "props", "--flake", ".", "--json", **here)
+        place = {"file": "props/rules.dsl", "line": 15, "column": 1}
+        assert answer["unsafe"] == [{
+            **block("props/rules.dsl", 15, 33, "  { outside, ... }: { imports = [ outside ]; }\n"),
+            "declaredBy": [{"call": outside, "location": place}],
+            "requiredBy": [reason(call("all", "box"), outside)],
+        }]
+        # The DSL files need not be named from the root of the flake.
+        assert text("why", "box", "inner.alice", "--user", "alice", "rules.dsl", "--flake", "..", cwd=root / "props", env=env) == """\
+box: home-manager.users.alice.inner.alice
+
+home.unsafe(box, alice, alice) at rules.dsl:19:40
+  declared by person(box, alice) at rules.dsl:19:1
+  required by:
+    all(box) -> person(box, alice)
+
+outside purposes DSL:
+  host.nix
+"""
+        assert text("why", "box", "empty", "props", "--flake", ".", **here) == "box: empty\n  nothing defines this option\n"
+        failure(["why", "box", "missing", "props", "--flake", "."], "box has no option missing", **here)
+        failure(["why", "other", "list", "props", "--flake", "."], "no nixosConfigurations.other", **here)
+        assert not (root / "flake.lock").exists()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python3 test/cli.py PURPOSES_EXECUTABLE")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("usage: python3 test/cli.py PURPOSES_EXECUTABLE [NIXPKGS_LIB]")
     EXECUTABLE = Path(sys.argv[1]).resolve()
+    LIBRARY = Path(sys.argv[2]) if len(sys.argv) == 3 else None
     main()
