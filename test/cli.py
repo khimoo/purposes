@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,24 +9,31 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def run(*args, cwd=HERE):
+def run(*args, cwd=HERE, env=None):
     return subprocess.run(
         [str(EXECUTABLE), *map(str, args)],
         cwd=cwd,
+        env={**os.environ, **(env or {})},
         capture_output=True,
         text=True,
         check=False,
     )
 
 
-def output(*args, cwd=HERE):
-    result = run(*args, cwd=cwd)
+def output(*args, **where):
+    result = run(*args, **where)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def failure(args, message, cwd=HERE):
-    result = run(*args, cwd=cwd)
+def text(*args, **where):
+    result = run(*args, **where)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def failure(args, message, **where):
+    result = run(*args, **where)
     assert result.returncode != 0 and not result.stdout, (args, result)
     assert message in result.stderr, (message, result.stderr)
     return result.stderr
@@ -65,9 +73,12 @@ def by_name(report):
 def main():
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "test.dsl"
-        for check in (queries, values, world, unsafe_blocks, invalid_programs, arguments):
+        for check in (
+            queries, values, world, unsafe_blocks, invalid_programs, arguments, reasons, removals, question_arguments,
+        ):
             check(source)
     projects()
+    flakes()
 
     example = output(HERE.parent / "examples" / "users.dsl")
     assert example["conflicts"] == []
@@ -360,6 +371,232 @@ def arguments(source):
         failure(bad, "usage:")
 
 
+PURPOSES = """\
+desk(m, u) <= { shell(m, u), web(server(web)), nixos.p."q.r"(m) = 1 }
+laptop(m, u) <= {
+  shell(m, u)
+  fonts(m, u)
+}
+shell(m, u) <= {
+  home.git.enable(m, u) = true
+  account.extraGroups(m, u) has "wheel"
+}
+fonts(m, u) <= { shell(m, u), nixos.fonts(m) = [mono, sans], nixos.unsafe(m) ```nix
+  { }
+  ```
+}
+mono(m) <= { mono in nixos.fonts(m), custom.option(m) = 1, custom.unsafe(m) ```nix
+  { }
+  ```
+}
+web(m) <= { nixos.web.enable(m) = true }
+idle(m) <= { nixos.web.enable(m) = true }
+server(web) = oci
+select { desk(box, alice), laptop(box, alice), mono(box), shell(box, alice), web(oci), laptop(pad, bob) }
+"""
+
+
+def node(source, line, *args):
+    return {"call": call(*args), "location": {"file": str(source), "line": line, "column": 1}}
+
+
+def reason(*chain):
+    return {"root": chain[0], "chain": list(chain)}
+
+
+def reasons(source):
+    source.write_text(PURPOSES, encoding="utf-8")
+    desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
+    mono, fonts, web = call("mono", "box"), call("fonts", "box", "alice"), call("web", "oci")
+
+    enabled = setting("set", "nixos.web.enable", ["oci"], True)
+    from_web = {
+        "declaredBy": [node(source, 18, "web", "oci")],
+        "requiredBy": [reason(desk, web), reason(web)],
+    }
+    answer = output("why", "oci", "web.enable", source, "--json")
+    assert answer == {
+        "kind": "option", "host": "oci", "option": "web.enable", "settings": [{**enabled, **from_web}],
+    }
+    for same in (
+        ("--json", source, "why", "oci", "web.enable"),
+        ("why", "--props", source, "oci", "--json", "web.enable"),
+        ("--source", source, source, "why", "oci", "web.enable", "--json"),
+    ):
+        assert output(*same) == answer, same
+    assert text("why", "oci", "web.enable", source) == f"""\
+oci: web.enable
+
+nixos.web.enable(oci) = true
+  declared by web(oci) at {source}:18:1
+  required by:
+    desk(box, alice) -> web(oci)
+    web(oci)
+"""
+
+    def found(*args):
+        return [(s["option"], s["args"], s["value"]) for s in output("why", *args, source, "--json")["settings"]]
+
+    git = ("home.git.enable", ["box", "alice"], True)
+    assert found("box", "git.enable", "--user", "alice") == [git]
+    assert found("box", "home-manager.users.alice") == [git]
+    assert found("box", "git.enable", "--user", "bob") == found("box", "git.enable") == []
+    assert found("box", "users.users.alice.extraGroups") == [("account.extraGroups", ["box", "alice"], "wheel")]
+    assert found("box", 'p."q.r"') == found("box", '"p"') == [('nixos.p."q.r"', ["box"], 1)]
+    assert found("box", "p.q.r") == found("box", "option") == []
+    assert found("oci", "web.enable.inner") == [("nixos.web.enable", ["oci"], True)]
+    assert text("why", "box", "p.q.r", source) == """\
+box: p.q.r
+  no rule declares this option
+  Unsafe blocks on box may define it. Add --flake FLAKE to look inside them.
+"""
+    assert "Unsafe" not in text("why", "oci", "p.q.r", source)
+
+    wheel = output("why", 'account.extraGroups(box, alice) has "wheel"', source, "--json")
+    assert wheel == {
+        "kind": "requirement",
+        "requirement": setting("member", "account.extraGroups", ["box", "alice"], "wheel"),
+        "active": True,
+        "declaredBy": [node(source, 6, "shell", "box", "alice")],
+        "requiredBy": [reason(desk, shell), reason(laptop, shell), reason(shell)],
+    }
+    assert output(source, "why", "wheel in account.extraGroups(box, alice)", "--json") == wheel
+    member = output("why", "nixos.fonts(box) has mono", "--props", source, "--json")
+    assert member["declaredBy"] == [node(source, 10, "fonts", "box", "alice"), node(source, 14, "mono", "box")]
+    assert member["requiredBy"] == [reason(laptop, fonts), reason(mono)]
+    assert text("why", "nixos.fonts(box) has serif", source) == (
+        'nixos.fonts(box) has "serif"\n  not required by the selection\n'
+    )
+
+    assert output("why", "web(oci)", source, "--json") == {
+        "kind": "call", **node(source, 18, "web", "oci"),
+        "reached": True, "covered": True, "requiredBy": from_web["requiredBy"],
+    }
+    for target, covered, line in (
+        ("idle(oci)", True, "  no selected call reaches it, but the selection covers its requirements"),
+        ("idle(box)", False, "  no selected call reaches it, and the selection does not cover its requirements"),
+    ):
+        answer = output("why", target, source, "--json")
+        assert (answer["reached"], answer["covered"], answer["requiredBy"]) == (False, covered, [])
+        assert text("why", target, source) == f"{target} at {source}:19:1\n{line}\n"
+    failure(["why", "missing(box)", source], "undefined call missing")
+    failure(["why", "idle(box) and", source], "why: expected '<host> <option>', a call, or a requirement")
+    failure(["why", "box", "p..q", source], "why: option:1:3: unexpected")
+
+    for clause, message in (
+        ("nixos.web.enable(m, extra) = true", "invalid option or argument count for nixos.web.enable"),
+        ("nixos(m) = true", "invalid option or argument count for nixos"),
+        ("home.web.enable(m) = true", "home expects 2 nonempty string arguments"),
+        ("home.unsafe(m) ```nix\n{ }\n```", "home expects 2 nonempty string arguments"),
+    ):
+        source.write_text(f"a(m) <= {{ {clause} }}\nselect {{ a(box) }}\n", encoding="utf-8")
+        failure(["why", "box", "web.enable", source], f"why: {message}")
+        assert output(source)["roots"] == [call("a", "box")]
+
+
+def removals(source):
+    source.write_text(PURPOSES, encoding="utf-8")
+    desk, laptop, shell = (call(name, "box", "alice") for name in ("desk", "laptop", "shell"))
+    mono, web = call("mono", "box"), call("web", "oci")
+    nothing = {"calls": [], "settings": [], "unsafe": []}
+
+    answer = output("remove", "laptop(box, alice)", source, "--json")
+    assert answer == {
+        "target": laptop,
+        "removed": {
+            "calls": [node(source, 10, "fonts", "box", "alice"), node(source, 2, "laptop", "box", "alice")],
+            "settings": [setting("set", "nixos.fonts", ["box"], ["mono", "sans"])],
+            "unsafe": [block(source, 10, 78, "  { }\n")],
+        },
+        "kept": {
+            "calls": [{**node(source, 6, "shell", "box", "alice"), "by": [desk, shell]}],
+            "settings": [{**setting("member", "nixos.fonts", ["box"], "mono"), "by": [mono]}],
+            "unsafe": [],
+        },
+    }
+    assert output("--props", source, "--json", "remove", "laptop(box,alice)") == answer
+    assert text(source, "remove", "laptop(box, alice)") == f"""\
+remove laptop(box, alice)
+
+removed calls:
+  fonts(box, alice) at {source}:10:1
+  laptop(box, alice) at {source}:2:1
+
+removed settings:
+  nixos.fonts(box) = ["mono", "sans"]
+
+removed unsafe blocks:
+  nixos.unsafe(box) at {source}:10:78
+
+kept calls:
+  shell(box, alice) at {source}:6:1
+    <- desk(box, alice)
+    <- shell(box, alice)
+
+kept settings:
+  nixos.fonts(box) has "mono"
+    <- mono(box)
+"""
+
+    assert output("remove", "desk(box, alice)", source, "--json") == {
+        "target": desk,
+        "removed": {
+            "calls": [node(source, 1, "desk", "box", "alice")],
+            "settings": [setting("set", 'nixos.p."q.r"', ["box"], 1)],
+            "unsafe": [],
+        },
+        "kept": {
+            **nothing,
+            "calls": [
+                {**node(source, 6, "shell", "box", "alice"), "by": [laptop, shell]},
+                {**node(source, 18, "web", "oci"), "by": [web]},
+            ],
+        },
+    }
+    assert output("remove", "web(oci)", source, "--json") == {
+        "target": web, "removed": nothing, "kept": {**nothing, "calls": [{**node(source, 18, "web", "oci"), "by": [desk]}]},
+    }
+    assert text("remove", "web(oci)", source) == f"""\
+remove web(oci)
+
+nothing removed
+
+kept calls:
+  web(oci) at {source}:18:1
+    <- desk(box, alice)
+"""
+    gone = output("remove", "mono(box)", source, "--json")
+    assert gone["removed"]["settings"] == [setting("set", "custom.option", ["box"], 1)]
+    assert [entry["scope"] for entry in gone["removed"]["unsafe"]] == ["custom"]
+    assert gone["kept"]["settings"] == [
+        {**setting("member", "nixos.fonts", ["box"], "mono"), "by": [laptop]},
+    ]
+
+    failure(["remove", "fonts(box, alice)", source], 'remove: fonts("box", "alice") is not selected')
+    failure(["remove", "nixos.p(box) = 1", source], "remove: call:1:")
+
+
+def question_arguments(source):
+    source.write_text("a(m) <= { nixos.x(m) = port(m) }\nselect { a(box) }\n", encoding="utf-8")
+    facts = ["--facts", '{"port":{"box":1}}']
+    assert output(*facts, "why", "box", "x", source, "--json")["settings"][0]["value"] == 1
+    assert output("remove", "a(box)", *facts, source, "--json")["removed"]["settings"][0]["value"] == 1
+    failure(["why", "box", "x", source, "--facts", "[]"], "--facts: ")
+    failure(["why", "box", "x"], "--props PATH")
+    for bad in (
+        ["why"], ["remove"], ["why", "a(box)"], ["remove", "a(box)"], [source, "why"], [source, "remove"],
+        ["why", "box", "x", "y", source], ["remove", "a(box)", "a(box)", source],
+        ["--props", source, "why"], ["--props", source, "why", "box", "x", "y"],
+        ["--props", source, "remove", "a(box)", source], ["--props", source, source, "why", "a(box)"],
+        ["why", "a(box)", source, "--candidate", "a(box)"], ["remove", "a(box)", source, "--have", "x(box) = 1"],
+        ["why", "a(box)", source, "--user", "alice"], ["remove", "a(box)", source, "--user", "alice"],
+        ["why", "box", "x", source, "--user", "alice", "--user", "bob"], ["why", "box", "x", source, "--unknown"],
+        ["why", "a(box)", source, "--flake", "."], ["remove", "a(box)", source, "--flake", "."],
+        [source, "--json"], [source, "--user", "alice"], [source, "--flake", "."],
+    ):
+        failure(bad, "usage:")
+
+
 def projects():
     """Rules of many files share one namespace, wherever the files lie."""
     fixture = [
@@ -446,8 +683,176 @@ def projects():
         )
 
 
+FLAKE = {
+    "flake.nix": """
+{
+  outputs = _: let
+    lib = import ./lib;
+    plan = (import ./purposes { inherit lib; }).compile { from = [ ./props ./rules.dsl ]; };
+  in {
+    nixosConfigurations.box = lib.evalModules {
+      specialArgs = { pkgs = { }; outside = ./outside.nix; };
+      modules = [ ./options.nix ./host.nix (plan.nixos "box") ];
+    };
+  };
+}
+""",
+    "options.nix": """
+{ lib, ... }:
+let
+  inherit (lib) types;
+  list = lib.mkOption { type = types.listOf types.str; default = [ ]; };
+in
+{
+  options = {
+    inherit list;
+    group = { inherit list; unset = list; };
+    empty = lib.mkOption { type = types.str; };
+    assertions = lib.mkOption { type = types.listOf types.attrs; };
+    sysctl = lib.mkOption { type = types.attrsOf types.int; default = { }; };
+    settings = lib.mkOption {
+      type = types.submodule { freeformType = types.attrsOf types.int; options = { inherit list; }; };
+    };
+    home-manager.users = lib.mkOption {
+      type = types.attrsOf (types.submodule ({ name, ... }: {
+        options = { inherit list; inner.${name} = list; };
+      }));
+    };
+  };
+}
+""",
+    "host.nix": """
+{ lib, ... }:
+{
+  list = [ "host" ];
+  sysctl = lib.mkMerge [ { a = 1; } { "a.b" = lib.mkIf false 1; } ];
+  home-manager.users.alice = { ... }: { inner.alice = [ "host" ]; };
+}
+""",
+    "outside.nix": """{ group.list = [ "outside" ]; }\n""",
+    "rules.dsl": """\
+select { rooted(box) }
+
+rooted(m) <= { nixos.unsafe(m) ```nix
+  { sysctl.rooted = 3; }
+  ```
+}
+""",
+    "props/rules.dsl": """\
+all(m) <= { stated(m), direct(m), nested(m), outside(m), person(m, alice), person(m, bob), nixos.list(m) has all }
+stated(m) <= { nixos.list(m) has stated, nixos.settings.declared(m) = 1 }
+direct(m) <= { nixos.unsafe(m) ```nix
+  { lib, ... }: {
+    list = [ "direct" ];
+    sysctl."a.b" = lib.mkForce 2;
+    settings = { free = 1; list = [ "direct" ]; };
+  }
+  ```
+}
+nested(m) <= { nixos.unsafe(m) ```nix
+  import ./modules
+  ```
+}
+outside(m) <= { nixos.unsafe(m) ```nix
+  { outside, ... }: { imports = [ outside ]; }
+  ```
+}
+person(m, u) <= { home.unsafe(m, u, u) ```nix
+  user: { list = [ user ]; inner.${user} = [ "rule" ]; }
+  ```
+}
+select { all(box) }
+""",
+    "props/modules/default.nix": "{ imports = [ ../shared.nix ]; }\n",
+    "props/shared.nix": """{ list = [ "shared" ]; home-manager.users.bob.list = [ "shared" ]; }\n""",
+}
+
+
+def flakes():
+    if LIBRARY is None:
+        print("skipped the flake test, which needs the lib directory of nixpkgs")
+        return
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve() / "flake"
+        shutil.copytree(LIBRARY, root / "lib")
+        shutil.copytree(HERE.parent / "nix", root / "purposes")
+        subprocess.run(["chmod", "-R", "u+w", root], check=True)
+        for name, content in FLAKE.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(content, encoding="utf-8")
+        # The build sandbox of checks.cli has no Nix daemon, so the store is private.
+        env = {
+            "NIX_REMOTE": f"{temp}/store", "NIX_STATE_DIR": f"{temp}/state", "NIX_CONF_DIR": temp, "HOME": temp,
+            "NIX_CONFIG": "substitute = false\nflake-registry =",
+        }
+        here = {"cwd": root, "env": env}
+
+        def why(option, *args):
+            answer = output("why", "box", option, "--props", "props", "--flake", ".", "--json", *args, **here)
+            assert "candidateUnsafe" not in answer and "path" not in answer
+            rules = [s["declaredBy"][0]["call"]["name"] for s in answer["settings"]]
+            return rules, [b["declaredBy"][0]["call"] for b in answer["unsafe"]], answer["external"]
+
+        direct, nested, outside = (call(name, "box") for name in ("direct", "nested", "outside"))
+        alice, bob = (call("person", "box", name) for name in ("alice", "bob"))
+        assert why("list") == (["all", "stated"], [direct, nested], ["host.nix"])
+        assert why("group") == why("group.list")[:2] + (["options.nix"],)
+        assert why("group.list") == ([], [outside], [])
+        assert why("group.unset") == ([], [], ["options.nix"])
+        assert why("empty") == ([], [], [])
+
+        assert why("sysctl.a") == ([], [], ["host.nix"])
+        assert why('sysctl."a.b"') == ([], [direct], [])
+        assert why("settings.free") == ([], [direct], [])
+        assert why("settings.declared") == (["stated"], [], [])
+        assert why("settings.list") == ([], [direct], [])
+
+        assert why("list", "--user", "alice") == ([], [alice], [])
+        assert why("home-manager.users.bob.list") == ([], [nested, bob], [])
+        assert why("inner.alice", "--user", "alice") == ([], [alice], ["host.nix"])
+
+        answer = output("why", "box", "group.list", "--props", "props", "--flake", ".", "--json", **here)
+        place = {"file": "props/rules.dsl", "line": 15, "column": 1}
+        assert answer["unsafe"] == [{
+            **block("props/rules.dsl", 15, 33, "  { outside, ... }: { imports = [ outside ]; }\n"),
+            "declaredBy": [{"call": outside, "location": place}],
+            "requiredBy": [reason(call("all", "box"), outside)],
+        }]
+        assert text("why", "box", "inner.alice", "--user", "alice", "rules.dsl", "--flake", "..", cwd=root / "props", env=env) == """\
+box: home-manager.users.alice.inner.alice
+
+home.unsafe(box, alice, alice) at rules.dsl:19:40
+  declared by person(box, alice) at rules.dsl:19:1
+  required by:
+    all(box) -> person(box, alice)
+
+outside purposes DSL:
+  host.nix
+"""
+        assert text("why", "box", "empty", "props", "--flake", ".", **here) == "box: empty\n  nothing defines this option\n"
+
+        above, below = ("rules.dsl", 3, 32), ("props/rules.dsl", 3, 32)
+        blocks = places(output("--props", ".", **here)["forward"]["unsafe"])
+        assert above in blocks and below in blocks
+        archive = shutil.make_archive(f"{temp}/archive", "gztar", temp, "flake")
+        for option, place in (("sysctl.rooted", above), ('sysctl."a.b"', below)):
+            for flake in (".", f"file://{archive}"):
+                answer = output("why", "box", option, "--props", ".", "--flake", flake, "--json", **here)
+                assert (places(answer["unsafe"]), answer["external"]) == ([place], []), (option, flake)
+        answer = output(
+            "why", "box", "sysctl.rooted", "--props", ".", "--props", "../rules.dsl", "--flake", ".", "--json",
+            cwd=root / "props", env=env,
+        )
+        assert (places(answer["unsafe"]), answer["external"]) == ([("../rules.dsl", 3, 32)], [])
+
+        failure(["why", "box", "missing", "props", "--flake", "."], "box has no option missing", **here)
+        failure(["why", "other", "list", "props", "--flake", "."], "no nixosConfigurations.other", **here)
+        assert not (root / "flake.lock").exists()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python3 test/cli.py PURPOSES_EXECUTABLE")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("usage: python3 test/cli.py PURPOSES_EXECUTABLE [NIXPKGS_LIB]")
     EXECUTABLE = Path(sys.argv[1]).resolve()
+    LIBRARY = Path(sys.argv[2]) if len(sys.argv) == 3 else None
     main()

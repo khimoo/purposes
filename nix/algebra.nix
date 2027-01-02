@@ -176,6 +176,19 @@ lattice
 
   unsafeBlocks = requirement: value.sortOn blockOrder (attrValues (open requirement).blocks);
 
+  atoms =
+    requirement:
+    let
+      r = open requirement;
+      entries =
+        state: values: rows:
+        builtins.concatMap (row: map (state row.key) (attrValues (values row))) (attrValues rows);
+    in
+    entries assign (row: row.values) r.exact
+    ++ entries member listed r.exact
+    ++ entries member (row: row.values) r.members
+    ++ map (id: seal { blocks.${id} = r.blocks.${id}; }) (attrNames r.blocks);
+
   # In normal form, a key with an exact value conflicts iff it has a second
   # exact value or any member left.
   conflicts =

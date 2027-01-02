@@ -13,4 +13,6 @@ rec {
     in
     if failures == [ ] then ok (map (r: r.value) results) else builtins.head failures;
   traverse = f: items: all (map f items);
+
+  orThrow = result: if result ? error then throw "purposes: ${result.error}" else result.value;
 }

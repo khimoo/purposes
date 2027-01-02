@@ -153,6 +153,40 @@ monotone and idempotent.
 Unsafe blocks participate in the order. A call that needs an unsafe block is in
 G(R) only if R contains that block.
 
+## Explanations
+
+An **atom** is a requirement with a single exact value, a single membership or a
+single block. The atoms of R are the entries of E, M ∪ L(E) and U, and R is their
+join. For an atom a, a ≤ R ⊔ T iff a ≤ R or a ≤ T, because ≤ is inclusion of
+these sets. Hence
+
+a ≤ F(S) iff a ≤ F({c}) for some c ∈ S.
+
+So each atom has calls in S that need it on their own, namely the c ∈ S with
+a ≤ F({c}). No atom depends on a combination of calls. A call states an atom if
+the atom lies below its direct requirements. Every call that needs an atom
+states it or reaches a call that does.
+
+**Why.** For a setting or block in F(S), the answer lists the calls that state it
+and the roots that need it. Each root comes with a shortest chain of calls to one
+that states it. For a call, the answer lists the roots that reach it, and says
+whether the call is in G(F(S)). An option path of a machine selects the settings
+of F(S) whose [option path](#nix-backend) on that machine is a prefix of it, or
+the reverse.
+
+**Remove.** Let c be a root and S′ = S ∖ {c}. The removed calls are those that S
+reaches and S′ does not. The removed requirements are the join of the atoms of
+F(S) that are not below F(S′). With F(S′), they join to F(S).
+
+The kept calls are c and the direct callees of removed calls, as far as S′
+reaches them. The kept requirements are the join of the atoms of the removed
+calls' direct requirements that are below F(S′) and not below the requirements
+of the kept calls. Each kept entry lists the roots in S′ that need it.
+
+An exact list has its members as atoms. If one rule assigns [1, 2] and another
+requires membership of 1, removing the first removes the list and keeps the
+membership.
+
 ## Nix backend
 
 The first component of an option name selects a scope. The leading arguments
@@ -188,6 +222,10 @@ the final merged values through assertions. These checks catch an unsafe module
 that changes a value in E or M. The module remains trusted code. It can set
 options outside E and M and act outside option values.
 
+Every definition carries the location of a rule that states it, and every block
+that of its opening fence. A failed assertion names all rules that state the
+exact value, or those that state a missing member.
+
 ## Shared cases
 
 Each case in [cases.json](cases.json) gives acyclic named rules over a single
@@ -209,10 +247,12 @@ it.
 | Order and equality of values | [value.nix](../nix/value.nix) | One encoding defines both. |
 | Grammar and locations | [lexer.nix](../nix/lexer.nix), [parser.nix](../nix/parser.nix) | Diagnostics are data that tests compare. |
 | W, static checks, C and r(c) | [ground.nix](../nix/ground.nix) | W is complete before grounding starts. r(c) is a join over an acyclic graph. |
-| `forward`, `closure`, `satisfied`, `interior` | [analysis.nix](../nix/analysis.nix) | All four come from the same connection. |
-| Projection to option paths and assertions | [backend.nix](../nix/backend.nix) | Concrete paths become keys of the same algebra, which detects conflicts again. |
+| `forward`, `closure`, `satisfied`, `interior`, `why`, `remove` | [analysis.nix](../nix/analysis.nix) | All of them come from the same connection. |
+| Scopes and option paths | [scopes.nix](../nix/scopes.nix) | The backend and `why` share one table. |
+| Definitions of an option in a NixOS configuration | [definitions.nix](../nix/definitions.nix) | The module system's own records of its evaluation. |
+| Projection to machines and assertions | [backend.nix](../nix/backend.nix) | Concrete paths become keys of the same algebra, which detects conflicts again. |
 | Isolation of sources | [sources.nix](../nix/sources.nix), [paths.nix](../nix/paths.nix) | Blocks see a filtered copy of the source tree. |
-| The laws | [laws.nix](../test/laws.nix) | It checks every triple of sample requirements, and every subset of a grounded graph against sample evidence. |
+| The laws | [laws.nix](../test/laws.nix) | It checks every triple of sample requirements, every subset of a grounded graph against sample evidence, and the removal of every root of a sample selection. |
 
 ### What the DSL excludes
 
@@ -221,7 +261,13 @@ selecting c₂ could exclude a package that c₁ requires, or override its value
 Then F({c₁}) ≤ F({c₁, c₂}) would fail, and no G could complete the connection.
 Adding a purpose could then break another one.
 
+[Explanations](#explanations) would fail as well. With an override, whether a
+value holds depends on the whole selection, so no root needs the value on its
+own. Removing a root could then add a requirement that the root had suppressed.
+
 The DSL therefore has no exclusion, no override and no priority. These belong to
 the module system below it, for example as `lib.mkForce` or `lib.mkDefault` in a
-host module or an `unsafe` block. The assertions report such a module if it
-changes a declared requirement.
+host module or an `unsafe` block. The DSL is a compiler for monotone contracts.
+It states what the merged configuration must satisfy, and the module system
+decides everything else. The assertions report a module that changes a declared
+requirement, together with the rules that declared it.

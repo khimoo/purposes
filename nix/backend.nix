@@ -3,6 +3,8 @@
 let
   algebra = import ./algebra.nix;
   value = import ./value.nix;
+  inherit (import ./result.nix) orThrow;
+  inherit (import ./scopes.nix) homeRoot projectBlock projectSetting;
 
   # A package reference stays symbolic until the target module supplies pkgs.
   resolve =
@@ -29,27 +31,36 @@ let
     settings:
     { config, pkgs, ... }:
     let
-      option = s: lib.setAttrByPath s.path (resolve pkgs s.value);
+      define =
+        s:
+        lib.setDefaultModuleLocation (showLocation (builtins.head s.origins).location) {
+          config = lib.setAttrByPath s.path (resolve pkgs s.value);
+        };
       check =
         s:
         let
           actual = lib.attrByPath s.path null config;
           expected = resolve pkgs s.value;
+          has = member: builtins.isList actual && builtins.elem member actual;
+          broken =
+            if s.op == "member" then builtins.filter (o: !has (resolve pkgs o.value)) s.origins else s.origins;
         in
         {
-          assertion =
-            if s.op == "member" then
-              builtins.isList actual && builtins.all (member: builtins.elem member actual) expected
-            else
-              actual == expected;
-          message = "purposes: ${lib.showOption s.path} failed ${s.op}";
+          assertion = if s.op == "member" then builtins.all has expected else actual == expected;
+          message = "purposes: ${lib.showOption s.path} failed ${s.op} (from ${showOrigins broken})";
         };
     in
     {
-      config = lib.mkMerge (map option settings ++ [ { assertions = map check settings; } ]);
+      imports = map define settings;
+      config.assertions = map check settings;
     };
 
   showLocation = l: "${l.file}:${toString l.line}:${toString l.column}";
+  showOrigins =
+    origins:
+    lib.concatStringsSep ", " (
+      lib.unique (map (o: "${o.call.name} at ${showLocation o.location}") origins)
+    );
 
   unsafeModule =
     load: block:
@@ -75,79 +86,37 @@ let
     if block.path == [ ] then
       wrapper
     else
-      { config = lib.setAttrByPath block.path ({ ... }: wrapper); };
+      {
+        _file = showLocation block;
+        config = lib.setAttrByPath block.path ({ ... }: wrapper);
+      };
 
-  homeRoot = user: [
-    "home-manager"
-    "users"
-    user
-  ];
-
-  # A scope consumes the leading arguments, a machine first, and places the
-  # option or block below a root on that machine.
-  scopes = {
-    nixos = {
-      arity = 1;
-      root = _: [ ];
-    };
-    home = {
-      arity = 2;
-      root = args: homeRoot (builtins.elemAt args 1);
-    };
-    account = {
-      arity = 2;
-      root = args: [
-        "users"
-        "users"
-        (builtins.elemAt args 1)
-      ];
-    };
-  };
-
-  target =
-    name: args:
+  knownPlace =
+    projection:
     let
-      scope = scopes.${name} or (throw "purposes: unknown scope ${name}");
+      place = orThrow projection;
     in
-    assert lib.assertMsg (
-      builtins.length args >= scope.arity
-      && builtins.all (v: builtins.isString v && v != "") (lib.take scope.arity args)
-    ) "purposes: ${name} expects ${toString scope.arity} nonempty string arguments";
-    {
-      machine = builtins.head args;
-      root = scope.root args;
-      rest = lib.drop scope.arity args;
-    };
+    if place ? unknownScope then throw "purposes: unknown scope ${place.unknownScope}" else place;
 
   placeSetting =
     s:
     let
-      segments = builtins.elemAt s.key 0;
-      place = target (builtins.head segments) (builtins.elemAt s.key 1);
-      option = builtins.tail segments;
+      place = knownPlace (projectSetting s);
     in
-    assert lib.assertMsg (
-      place.rest == [ ] && option != [ ]
-    ) "purposes: invalid option or argument count for ${lib.showOption segments}";
     {
       inherit (s) op value;
       inherit (place) machine;
-      key = place.root ++ option;
+      key = place.path;
     };
 
   placeBlock =
     block:
     let
-      place = target block.scope block.args;
+      place = knownPlace (projectBlock block);
     in
-    assert lib.assertMsg (portable place.rest)
+    assert lib.assertMsg (portable place.args)
       "purposes: cannot pass package references to unsafe at ${showLocation block}";
-    block
-    // {
-      inherit (place) machine;
-      path = place.root;
-      args = place.rest;
-    };
+    block // place;
 
 in
 {
@@ -163,6 +132,7 @@ in
     }:
     let
       byMachine = lib.groupBy (item: item.machine);
+      byOption = lib.groupBy (s: value.id s.key);
       blocks = byMachine (map placeBlock (algebra.unsafeBlocks forward));
 
       # Two DSL keys can denote one option. Joining again, now with the concrete
@@ -183,34 +153,34 @@ in
       describe =
         machine: conflict:
         let
-          states =
-            s:
-            let
-              place = placeSetting s;
-            in
-            place.machine == machine && place.key == conflict.key;
-          origins = builtins.filter (n: builtins.any states (algebra.settings n.direct)) nodes;
           show = lib.concatMapStringsSep ", " value.show;
         in
         "purposes: conflicting requirements for ${machine}.${lib.showOption conflict.key}: exactly ${show conflict.values}"
         + lib.optionalString (conflict.missing != [ ]) " without ${show conflict.missing}"
-        + " from ${
-           lib.concatMapStringsSep ", " (n: "${n.call.name} at ${showLocation n.location}") origins
-         }";
+        + " from ${showOrigins directByOption.${machine}.${value.id conflict.key}}";
+
+      placeDirect =
+        node: map (s: placeSetting s // { inherit (node) call location; }) (algebra.settings node.direct);
+      directByOption = lib.mapAttrs (_: byOption) (byMachine (lib.concatMap placeDirect nodes));
 
       # One definition per option. The module system concatenates lists, so a
       # second definition of an exact list would change it.
       definitions =
-        requirement:
-        lib.mapAttrsToList (_: settings: {
-          inherit (builtins.head settings) op;
-          path = (builtins.head settings).key;
-          value =
-            if (builtins.head settings).op == "set" then
-              (builtins.head settings).value
-            else
-              map (s: s.value) settings;
-        }) (lib.groupBy (s: value.id s.key) (algebra.settings requirement));
+        machine:
+        lib.mapAttrsToList (
+          id: settings:
+          let
+            inherit (builtins.head settings) op key;
+          in
+          {
+            inherit op;
+            path = key;
+            value = if op == "set" then (builtins.head settings).value else map (s: s.value) settings;
+            origins = map (s: { inherit (s) call location value; }) (
+              builtins.filter (s: s.op == op) directByOption.${machine}.${id}
+            );
+          }
+        ) (byOption (algebra.settings (concrete.${machine} or algebra.empty)));
 
       project =
         machine: root:
@@ -222,7 +192,7 @@ in
               lib.take size entry.path == root
             ) "purposes: ${machine} has requirements outside ${lib.showOption root}";
             entry // { path = lib.drop size entry.path; };
-          options = map relative (definitions (concrete.${machine} or algebra.empty));
+          options = map relative (definitions machine);
           modules = map relative (blocks.${machine} or [ ]);
         in
         builtins.deepSeq [ options modules ] {

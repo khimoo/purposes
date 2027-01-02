@@ -25,9 +25,9 @@ let
   };
   assertions = list lib.types.attrs;
   # A system whose homes are submodules, like Home Manager's NixOS module.
-  evaluateFor =
+  systemFor =
     target: modules:
-    (lib.evalModules {
+    lib.evalModules {
       specialArgs.pkgs = target;
       modules = modules ++ [
         {
@@ -50,7 +50,8 @@ let
           };
         }
       ];
-    }).config;
+    };
+  evaluateFor = target: modules: (systemFor target modules).config;
   evaluate = evaluateFor pkgs;
   # A home that is evaluated on its own.
   evaluateHome =
@@ -70,6 +71,7 @@ let
       ];
     }).config;
   passes = config: builtins.all (a: a.assertion) config.assertions;
+  failures = config: map (a: a.message) (builtins.filter (a: !a.assertion) config.assertions);
 
   backend = compile { from = [ ./backend ]; };
   office = evaluate [ (backend.nixos "office") ];
@@ -124,20 +126,19 @@ let
   badges = machine "badges";
   badgesHome = evaluateHome [ (scoped.standalone "badges" "alice") ];
 
+  sourceOf = text: builtins.unsafeDiscardStringContext (builtins.toFile "case.dsl" text);
   # One rule for machine m and user alice, from the given clauses.
   program =
     clauses:
     compile {
       from =
         /.
-        + builtins.unsafeDiscardStringContext (
-          builtins.toFile "case.dsl" ''
-            case(m, u) <= {
-              ${clauses}
-            }
-            select { case(m, alice) }
-          ''
-        );
+        + sourceOf ''
+          case(m, u) <= {
+            ${clauses}
+          }
+          select { case(m, alice) }
+        '';
     };
   fence = code: "```nix\n${code}\n```";
 
@@ -529,6 +530,56 @@ assert builtins.all
     { test.fonts = lib.mkForce [ "a" ]; }
     { users.users.alice.extraGroups = lib.mkForce [ ]; }
     { home-manager.users.bob.test.fonts = lib.mkForce [ ]; }
+  ];
+
+assert
+  failures (evaluate [
+    (world.nixos "client")
+    {
+      test.fonts = lib.mkForce [ "a" ];
+      users.users.alice.extraGroups = lib.mkForce [ ];
+      home-manager.users.bob.test.fonts = lib.mkForce [ ];
+    }
+  ]) == [
+    "purposes: home-manager.users.bob.test.fonts failed member (from tagged at ${toString ./world/rules.dsl}:22:1)"
+    "purposes: test.fonts failed member (from use at ${toString ./world/rules.dsl}:15:1)"
+    "purposes: users.users.alice.extraGroups failed member (from admin at ${toString ./world/rules.dsl}:21:1)"
+  ];
+assert
+  failures forcedHome == [
+    "purposes: home-manager.users.alice.test.fonts failed set (from font at ${toString ./scopes/rules.dsl}:6:1)"
+  ];
+assert
+  failures (evaluateHome [ (scoped.standalone "overridden" "alice") ]) == [
+    "purposes: test.fonts failed set (from font at ${toString ./scopes/rules.dsl}:6:1)"
+  ];
+assert
+  let
+    source = sourceOf ''
+      one(m) <= { nixos.test.fonts(m) = ["a", "b"] }
+      two(m) <= { nixos.test.fonts(m) = ["a", "b"] }
+      part(m) <= { "b" in nixos.test.fonts(m) }
+      select { one(m), two(m), part(m) }
+    '';
+    plan = compile { from = /. + source; };
+    system = systemFor pkgs [ (plan.nixos "m") ];
+  in
+  system.options.test.fonts.files == [ "${source}:1:1" ]
+  &&
+    system.config.test.fonts == [
+      "a"
+      "b"
+    ]
+  && passes system.config
+  &&
+    failures (evaluate [
+      (plan.nixos "m")
+      { test.fonts = lib.mkForce [ "b" ]; }
+    ]) == [ "purposes: test.fonts failed set (from one at ${source}:1:1, two at ${source}:2:1)" ];
+assert
+  sorted (systemFor pkgs [ (scoped.nixos "overridden") ]).options.home-manager.users.files == [
+    "${toString ./scopes/rules.dsl}:27:21"
+    "${toString ./scopes/rules.dsl}:6:1"
   ];
 
 # A home and the option that embeds it are one path, where requirements combine

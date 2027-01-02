@@ -7,7 +7,7 @@ let
   galois = import ../nix/galois.nix;
   ground = import ../nix/ground.nix;
   parser = import ../nix/parser.nix;
-  inherit (import ../nix/analysis.nix) analyze;
+  inherit (import ../nix/analysis.nix) analyze explain;
   inherit (algebra)
     below
     empty
@@ -124,6 +124,15 @@ let
           && equal "the join is the least upper bound" (below x z && below y z) (below (join x y) z)
         )
       )
+    );
+    assert forAll samples (
+      x:
+      let
+        parts = map (a: algebra.settings a ++ algebra.unsafeBlocks a) (algebra.atoms x);
+      in
+      forAll parts (entries: equal "an atom holds one entry" 1 (builtins.length entries))
+      && isSubset (lib.concatLists parts) (expansion x)
+      && isSubset (expansion x) (lib.concatLists parts)
     );
     assert forAll samples (
       x:
@@ -288,6 +297,226 @@ let
     assert fails ((right (run program [ ])).connection.lower [ (id "extra(box)") ]);
     true;
 
+  explanations =
+    let
+      program = ''
+        exact(m) <= { p(m) = [1, 2], shared(m) }
+        part(m) <= { 1 in p(m) }
+        outer(m) <= { inner(m), shared(m), q(m) = 1 }
+        inner(m) <= { shared(m) }
+        again(m) <= { q(m) = 1 }
+        shared(m) <= { r(m) has 1, nixos.unsafe(m) ```nix
+          { }
+        ``` }
+        tag(m, x) <= { t(m) has x, nixos.unsafe(m) ```nix
+          { }
+        ``` }
+        idle(m) <= {}
+        unselected(m) <= { exact(m), u(m) = 1 }
+        select {
+          exact(box), part(box), outer(box), inner(box), again(box)
+          tag(box, 1), tag(box, 2), idle(box)
+        }
+      '';
+      analysis = right (run program [ "unselected(box)" ]);
+      inherit (analysis) forward nodes selected;
+      inherit (analysis.connection) lower;
+      explanation = explain analysis;
+      roots = analysis.report.roots;
+      universe = map (n: ground.callId n.call) nodes;
+      nodeOf = c: lib.findFirst (n: n.call == c) null nodes;
+      reach = calls: lib.unique (lib.concatMap (c: [ c ] ++ reach (nodeOf c).calls) calls);
+      atom =
+        entry:
+        if entry ? code then
+          algebra.embed entry
+        else
+          algebra.stated {
+            inherit (entry) op args value;
+            option = right (parser.parseOption entry.option);
+          };
+      needing = a: calls: builtins.filter (c: below a (lower [ (ground.callId c) ])) calls;
+      calls = map (entry: entry.call);
+
+      isEdge = from: to: builtins.elem to (nodeOf from).calls;
+      explains =
+        a: reason:
+        equal "the declaring calls" (calls (builtins.filter (n: below a n.direct) nodes)) (
+          calls reason.declaredBy
+        )
+        && equal "the roots that need an atom" (needing a roots) (map (r: r.root) reason.requiredBy)
+        && forAll reason.requiredBy (
+          { root, chain }:
+          equal "a chain starts at its root" root (builtins.head chain)
+          && equal "a chain ends at a declaring call" true (
+            builtins.elem (lib.last chain) (calls reason.declaredBy)
+          )
+          && equal "a chain follows calls" true (
+            builtins.all lib.id (lib.zipListsWith isEdge chain (builtins.tail chain))
+          )
+        );
+
+      removal =
+        target:
+        let
+          remaining = lib.remove target roots;
+          after = lower (map ground.callId remaining);
+          inherit (right (explanation.remove target)) removed kept;
+          entries = part: part.settings ++ part.unsafe;
+          lost = joinAll (map atom (entries removed));
+        in
+        equal "what stays and what goes make up the selection" forward (join after lost)
+        && forAll (entries removed) (
+          entry: equal "a removed entry still holds" false (below (atom entry) after)
+        )
+        && equal "the removed calls" (sort (
+          map ground.callId (lib.subtractLists (reach remaining) (reach roots))
+        )) (sort (map ground.callId (calls removed.calls)))
+        && forAll (entries kept) (
+          entry:
+          equal "a kept entry still holds" true (below (atom entry) after)
+          && equal "a kept entry lacks a root" false (entry.by == [ ])
+          && equal "the roots that keep an entry" (needing (atom entry) remaining) entry.by
+        )
+        && forAll kept.calls (
+          entry:
+          equal "a kept call lacks a root" false (entry.by == [ ])
+          && equal "the roots that keep a call" (builtins.filter (
+            r: builtins.elem entry.call (reach [ r ])
+          ) remaining) entry.by
+        )
+        && equal "the answer accounts for every requirement of the removed calls" true (
+          below (joinAll (map (entry: (nodeOf entry.call).direct) removed.calls)) (
+            joinAll (
+              [
+                lost
+                (lower (map ground.callId (calls kept.calls)))
+              ]
+              ++ map atom (entries kept)
+            )
+          )
+        );
+      summary =
+        text:
+        let
+          inherit (right (explanation.remove (call text))) removed kept;
+          show = part: {
+            calls = map (entry: entry.call.name) part.calls;
+            settings = map (entry: "${entry.option} ${entry.op} ${builtins.toJSON entry.value}") part.settings;
+            unsafe = builtins.length part.unsafe;
+          };
+        in
+        {
+          removed = show removed;
+          kept = show kept;
+        };
+      chainOf =
+        text:
+        map (r: map (c: c.name) r.chain)
+          (explanation.whyRequirement (right (parser.parseRequirement text))).requiredBy;
+    in
+    assert
+      let
+        atoms = lib.unique (lib.concatMap algebra.atoms (map (n: n.transitive) nodes ++ samples));
+        above = map (a: builtins.filter (id: below a (lower [ id ])) universe) atoms;
+      in
+      forAll (subsets universe) (
+        s:
+        let
+          joined = lower s;
+        in
+        builtins.all lib.id (
+          lib.zipListsWith (
+            a: ids:
+            equal "an atom below a join is below one of its parts" (builtins.any (id: builtins.elem id ids) s) (
+              below a joined
+            )
+          ) atoms above
+        )
+      );
+    assert forAll roots removal;
+    assert equal "a partly retained list" {
+      removed = {
+        calls = [ "exact" ];
+        settings = [ "p set [1,2]" ];
+        unsafe = 0;
+      };
+      kept = {
+        calls = [ "shared" ];
+        settings = [ "p member 1" ];
+        unsafe = 0;
+      };
+    } (summary "exact(box)");
+    assert equal "a block shared by two calls" {
+      removed = {
+        calls = [ "tag" ];
+        settings = [ "t member 1" ];
+        unsafe = 0;
+      };
+      kept = {
+        calls = [ ];
+        settings = [ ];
+        unsafe = 1;
+      };
+    } (summary "tag(box, 1)");
+    assert equal "a redundant root" {
+      removed = {
+        calls = [ ];
+        settings = [ ];
+        unsafe = 0;
+      };
+      kept = {
+        calls = [ "inner" ];
+        settings = [ ];
+        unsafe = 0;
+      };
+    } (summary "inner(box)");
+    assert forAll [ "shared(box)" "unselected(box)" "missing(box)" ] (
+      text: (explanation.remove (call text)) ? error
+    );
+    assert (explanation.whyCall (call "missing(box)")) ? error;
+    assert forAll (algebra.settings forward) (
+      s:
+      explains (algebra.setting s) (
+        explanation.whyRequirement {
+          inherit (s) op value;
+          option = builtins.elemAt s.key 0;
+          args = builtins.elemAt s.key 1;
+        }
+      )
+    );
+    assert
+      let
+        blocks =
+          (right (
+            explanation.whyOption {
+              host = "box";
+              option = [ "any" ];
+            }
+          )).candidateUnsafe;
+      in
+      equal "the blocks of a host" 2 (builtins.length blocks) && forAll blocks (b: explains (atom b) b);
+    assert equal "the shortest chains" [
+      [
+        "exact"
+        "shared"
+      ]
+      [
+        "outer"
+        "shared"
+      ]
+      [
+        "inner"
+        "shared"
+      ]
+    ] (chainOf "r(box) has 1");
+    assert equal "an entailed member" [
+      [ "exact" ]
+      [ "part" ]
+    ] (chainOf "p(box) has 1");
+    assert equal "a requirement of nobody" [ ] (chainOf "p(box) has 3");
+    true;
+
   # An operation that retracts a requirement has no adjoint. The test above
   # would reject it, whatever G it came with.
   retraction =
@@ -405,6 +634,8 @@ let
       ''p(m) = pkgs."a"''
       ''pkgs."a" in p(m)''
     ] (text: (parser.parseRequirement text) ? error);
+    assert equal "an option path" [ "a b" "c" "d.e" ] (right (parser.parseOption ''"a b".c . "d.e"''));
+    assert forAll [ "" "a." "a b" "a(m)" "a.1" ] (text: (parser.parseOption text) ? error);
     assert equal "escapes" "# \"\\ \tA雪AB\n" (value ''
       "# \"\\ \t\65\38634\x41\&B\
                \\n"'');
@@ -424,20 +655,28 @@ let
       count = 3000;
       numbers = lib.genList toString count;
       text = lib.concatMapStrings (n: "r${n}(m) <= {\n  p(m) has ${n}\n}\n") numbers;
+      analysis = right (
+        run "${text}all(m) <= {\n${
+          lib.concatMapStringsSep "\n" (n: "r${n}(m)") numbers
+        }\n}\nselect { all(box) }" [ ]
+      );
+      explanation = explain analysis;
     in
-    assert equal "a long program" count (
-      builtins.length
-        (right (
-          run "${text}all(m) <= {\n${
-            lib.concatMapStringsSep "\n" (n: "r${n}(m)") numbers
-          }\n}\nselect { all(box) }" [ ]
-        )).report.forward.settings
+    assert equal "a long program" count (builtins.length analysis.report.forward.settings);
+    assert equal "a large removal" count (
+      builtins.length (right (explanation.remove (call "all(box)"))).removed.settings
+    );
+    assert equal "a wide search" [ "all" "r2999" ] (
+      map (c: c.name)
+        (builtins.head (explanation.whyRequirement (right (parser.parseRequirement "p(box) has 2999")))
+          .requiredBy).chain
     );
     true;
 in
 assert semilattice;
 assert normalForm;
 assert adjunction;
+assert explanations;
 assert retraction;
 assert programs;
 assert phrases;

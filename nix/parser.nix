@@ -117,20 +117,20 @@ let
           else
             yield [ first ] next
         );
+      segment = i: if is "string" i then yield (token i).value (i + 1) else name i;
+      segments =
+        first: i:
+        andThen (first i) (
+          item: next:
+          if is "." next then
+            andThen (segments segment (next + 1)) (others: yield ([ item ] ++ others))
+          else
+            yield [ item ] next
+        );
       # Every segment after the scope may be a string, because Nix attribute
       # names can hold characters that DSL names cannot.
-      optionPath =
-        i:
-        let
-          segment = at: if is "string" at then yield (token at).value (at + 1) else name at;
-          others =
-            at:
-            if is "." at then
-              andThen (segment (at + 1)) (first: next: andThen (others next) (rest: yield ([ first ] ++ rest)))
-            else
-              yield [ ] at;
-        in
-        andThen (name i) (scope: next: andThen (others next) (rest: yield ([ scope ] ++ rest)));
+      scopedOptionPath = segments name;
+      optionPath = segments segment;
 
       arguments =
         item: i:
@@ -214,7 +214,7 @@ let
       };
       memberOf =
         value: i:
-        andThen (optionPath i) (
+        andThen (scopedOptionPath i) (
           option: next: andThen (operands next) (args: yield (require "member" option args value))
         );
 
@@ -225,7 +225,7 @@ let
             value: next: if isWord "in" next then memberOf value (next + 1) else unexpected next "in"
           )
         else
-          andThen (optionPath i) (
+          andThen (scopedOptionPath i) (
             names: next:
             if is "(" next then
               andThen (arguments expression next) (applied i names next)
@@ -437,6 +437,7 @@ let
           )
         )
       );
+      option = report (complete (optionPath 0));
       requirement = report (
         andThen (complete (clause 0)) (
           c: end:
@@ -456,5 +457,6 @@ in
   inherit (lexer) isName;
   parseProgram = file: text: (parserFor file text).program;
   parseCall = text: (parserFor "call" text).call;
+  parseOption = text: (parserFor "option" text).option;
   parseRequirement = text: (parserFor "requirement" text).requirement;
 }

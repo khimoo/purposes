@@ -35,7 +35,7 @@
             touch "$out"
           '';
           cli = pkgs.runCommand "purposes-cli" { LANG = "C.UTF-8"; } ''
-            ${python} ${self}/test/cli.py ${purposes}
+            ${python} ${self}/test/cli.py ${purposes} ${nixpkgs}/lib
             touch "$out"
           '';
           laws = import ./test/laws.nix { inherit pkgs; };
